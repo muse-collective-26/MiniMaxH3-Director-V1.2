@@ -110,7 +110,7 @@ class CoreTests(unittest.TestCase):
                 if args[3] == 'remote':
                     return subprocess.CompletedProcess(args, 0, 'https://github.com/Comfy-Org/ComfyUI.git', '')
                 if args[3] == 'fetch':
-                    return subprocess.CompletedProcess(args, 0, '', '')  # target already fetched in fixture
+                    return subprocess.CompletedProcess(args, 0, '', '')
                 return real_run(args, **kwargs)
             with patch.object(core, 'CORE_REVISION', target), \
                  patch.object(core, 'TEMPLATE_SNAPSHOTS', {old}), \

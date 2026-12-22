@@ -1,10 +1,3 @@
-"""Runtime patch for MiniMax H3 hybrid conditioning.
-
-Kept in this custom node so the Comfy core remains untouched. The upstream H3
-extra_conds builds the layout metadata correctly but its visual latent list is
-last-writer-wins when keyframes and refs coexist; this wrapper preserves the
-same order as PackedLayout.
-"""
 
 _PATCHED = False
 

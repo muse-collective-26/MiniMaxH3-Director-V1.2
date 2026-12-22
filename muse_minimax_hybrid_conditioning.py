@@ -1,8 +1,3 @@
-"""MiniMax H3 hybrid ref2va + fl2va conditioning.
-
-Keeps reference blocks and first/last keyframe pins in ONE conditioning payload.
-The H3 core already supports both payload fields in PackedLayout.
-"""
 import math
 import torchaudio
 
@@ -98,7 +93,6 @@ class MiniMaxH3HybridRefAndKeyframe(io.ComfyNode):
                                "latent_w": tw // 16, "latent": vae.encode(resized)})
 
         if also_ref_first_frame and first_frame is not None:
-            # It is deliberately appended after user refs: it becomes the next Picture ordinal.
             ref_items.append({"type": "image", "data": keyframe_images[0]})
             ref_blocks.append({"kind": "image", "latent_h": height // 16,
                                "latent_w": width // 16, "latent": vae.encode(keyframe_images[0])})

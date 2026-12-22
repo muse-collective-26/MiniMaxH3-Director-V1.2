@@ -73,11 +73,8 @@ def _scan_latent_upscale_models():
     return names if names else [f"(place a model in ComfyUI/models/{_LATENT_UPSCALE_MODEL_FOLDER}/)"]
 
 
-# ── Shared helpers — duplicated from muse_minimax_refine_v1_3.py verbatim ───
 
 def _execute_comfy_node(node_class, **kwargs):
-    """Invoke a ComfyUI node's main entrypoint, whether it is a comfy_api io.ComfyNode
-    (classmethod 'execute') or a legacy node (instance method named by FUNCTION)."""
     if hasattr(node_class, "execute"):
         return node_class.execute(**kwargs)
     fn_name = getattr(node_class, "FUNCTION", None)
@@ -88,7 +85,6 @@ def _execute_comfy_node(node_class, **kwargs):
 
 
 def _unpack_node_result(out):
-    """Normalise a node return (io.NodeOutput, tuple, list or dict) into a tuple of outputs."""
     if out is None:
         return ()
     for attr in ("result", "args", "values", "outputs"):
@@ -111,14 +107,11 @@ def _unpack_node_result(out):
 def _load_scout_chunk(path):
     try:
         return torch.load(path, map_location="cpu", weights_only=False)
-    except TypeError:  # Compatibility with older PyTorch builds.
+    except TypeError:
         return torch.load(path, map_location="cpu")
 
 
 def _rebuild_keyframe_conditioning(positive, vae, first_frame, last_frame, tgt_w_px, tgt_h_px, frame_count):
-    """Mirrors MuseMinimaxDirector's own _rebuild_keyframe_conditioning_for_stage2 exactly
-    (same resize conventions, same conditioning keys) — ported here rather than imported,
-    same reasoning V1.3 already documents for its own copy of this function."""
     if first_frame is None and last_frame is None:
         return positive
     if frame_count is None:
@@ -131,9 +124,6 @@ def _rebuild_keyframe_conditioning(positive, vae, first_frame, last_frame, tgt_w
         img = _resize(first_frame[:1], tgt_w_px, tgt_h_px, "disabled")
         new_keyframes.append({"resolved_frame_index": 0, "latent": vae.encode(img)})
 
-    # Deliberately do not re-encode the supplied last frame at Stage 2. Stage 1 has
-    # already used it to shape the trajectory; imposing a fresh high-resolution copy
-    # here caused the generated approach to snap back to the source image near the end.
     return node_helpers.conditioning_set_values(
         positive, {"minimax_keyframes": new_keyframes, "minimax_frame_count": frame_count})
 
@@ -142,7 +132,6 @@ def _rebuild_stage1_continuation(model, clip, vae, audio_vae, prompt, old_stage1
                                  first_frame, last_frame, frame_count, seed, steps,
                                  first_pass_steps, sampler_name, scheduler,
                                  carry_images, carry_audio, carry_length):
-    """Re-run a continuation chunk's Stage 1 from the newly refined predecessor."""
     from nodes import NODE_CLASS_MAPPINGS
     BasicGuider = NODE_CLASS_MAPPINGS["BasicGuider"]
     BasicScheduler = NODE_CLASS_MAPPINGS["BasicScheduler"]
@@ -159,8 +148,6 @@ def _rebuild_stage1_continuation(model, clip, vae, audio_vae, prompt, old_stage1
     samples = old_video["samples"]
     width, height = int(samples.shape[-1]) * 16, int(samples.shape[-2]) * 16
 
-    # Free the main DiT before the text encoder loads for this rebuild's own prompt —
-    # same fix as _refine_one_chunk_beta's own copy of this pattern.
     try:
         import comfy.model_management as _mm
         _mm.unload_all_models()
@@ -188,8 +175,6 @@ def _rebuild_stage1_continuation(model, clip, vae, audio_vae, prompt, old_stage1
         MaskedContext, latent=latent, source_latent=source_latent,
         context_length=carry_n, audio_feather_ticks=8))[0]
 
-    # Free the text encoder before the DiT needs to reload for sampling — mirrored
-    # handoff back the other way, same as _refine_one_chunk_beta's own copy.
     try:
         import comfy.model_management as _mm
         _mm.unload_all_models()
@@ -226,10 +211,6 @@ def _refine_one_chunk_beta(
     raw_latent_carry_test, carry_context_latent,
     log_label,
 ):
-    """Same overall shape as V1.3's own _refine_one_chunk (upscale, priming pass,
-    recombine, final DisableNoise pass, decode, trim) — two things changed to match
-    what the Beta Director actually does: the upscale step, and the continuity carry.
-    """
     from nodes import NODE_CLASS_MAPPINGS
     CLIPTextEncode = NODE_CLASS_MAPPINGS["CLIPTextEncode"]
     BasicGuider = NODE_CLASS_MAPPINGS["BasicGuider"]
@@ -254,9 +235,6 @@ def _refine_one_chunk_beta(
         LTXVSeparateAVLatent, av_latent=chunk_latent,
     ))[:2]
 
-    # Same pass1_raw-vs-pass1_denoised note as V1.3 — the saved chunk latent only
-    # ever carries pass1_denoised's audio half; pass1_raw's is stashed separately
-    # by the Director when present, and is the correct source.
     if isinstance(chunk_latent, dict) and "_muse_two_stage_raw_audio" in chunk_latent:
         audio_carry = chunk_latent["_muse_two_stage_raw_audio"]
 
@@ -271,11 +249,6 @@ def _refine_one_chunk_beta(
 
     sampler = _unpack_node_result(_execute_comfy_node(KSamplerSelect, sampler_name=sampler_name))[0]
 
-    # Free the main DiT before the text encoder loads for this chunk's own prompt —
-    # same reasoning as the unload before the upscaler below, mirrored for the
-    # handoff into THIS chunk. On a multi-chunk candidate, the previous chunk's
-    # model is still resident here with nothing having cleared it, and the text
-    # encoder call below only needs clip/vae, not the model.
     try:
         import comfy.model_management as _mm
         _mm.unload_all_models()
@@ -292,17 +265,6 @@ def _refine_one_chunk_beta(
     else:
         positive = _unpack_node_result(_execute_comfy_node(CLIPTextEncode, clip=clip, text=chunk_prompt))[0]
 
-    # Free the main DiT before the upscaler loads its own weights. The upscaler
-    # (MinimaxH3LatentUpscaler3D) never asks ComfyUI to make room for itself — it
-    # just does a raw model.to(device) and hopes there's free VRAM sitting around.
-    # Confirmed 2026-09-04: a generously-reserved main model (H3AutoReserve's
-    # "roomy" branch, or simply a small GGUF model that fits with headroom to
-    # spare) stays fully resident with nothing forcing it out, so the upscaler's
-    # own load can OOM even on a card with plenty of total VRAM. Unloading here
-    # is safe — BasicGuider below is the next thing that actually touches `model`,
-    # and ComfyUI reloads it automatically the moment that call needs it, by
-    # which point the upscaler has already unloaded itself (force_unload=True,
-    # already the default below) and is out of the way.
     try:
         import comfy.model_management as _mm
         _mm.unload_all_models()
@@ -310,10 +272,6 @@ def _refine_one_chunk_beta(
         log.warning("[MuseMinimaxRefineV2] %s: could not unload the main model "
                     "before the Stage-2 upscaler — continuing anyway.", log_label)
 
-    # MinimaxH3LatentUpscaler3D — the actual swap. Same call shape as the Beta
-    # Director's own two-stage upscale step (force_unload=True, fp16, CUDA), so the
-    # upscale a refined candidate gets here matches what it would have gotten had
-    # two_stage_seed_hunt_latent_only been off during scouting.
     upscaled_result = _unpack_node_result(_execute_comfy_node(
         MinimaxH3LatentUpscaler3D,
         latent={"samples": video_samples},
@@ -330,14 +288,8 @@ def _refine_one_chunk_beta(
     eff_x = tgt_w / cur_w_latent if cur_w_latent else 0.0
     eff_y = tgt_h / cur_h_latent if cur_h_latent else 0.0
 
-    # Keyframe lock — resize/re-encode the ORIGINAL keyframe images fresh at THIS
-    # pass's own (upscaled) resolution, matching Director's own Stage 2 fix.
     positive = _rebuild_keyframe_conditioning(positive, vae, first_frame, last_frame, tgt_w * 16, tgt_h * 16, frame_count)
 
-    # Free the text encoder (still resident from earlier in this function) before
-    # the DiT needs to reload for sampling. The upscaler above already unloads
-    # itself (force_unload=True), so this is specifically clearing the text
-    # encoder's own room, not re-doing the upscaler's own unload.
     try:
         import comfy.model_management as _mm
         _mm.unload_all_models()
@@ -380,12 +332,6 @@ def _refine_one_chunk_beta(
 
     carry_trim_frames = 0
     if raw_latent_carry_test and carry_context_latent is not None:
-        # Genuinely freezes recombined's own opening latent using the PREVIOUS
-        # refined chunk's own raw final sampled latent (carry_context_latent — this
-        # refine pass's own equivalent of Director Beta's prev_chunk_final_context_latent),
-        # no VAE decode/re-encode round trip. Same node V1.3's own carry already used,
-        # fed the raw latent instead of a lossy pixel re-encode — see this node's own
-        # module docstring for why this replaces (not layers onto) Auto-Chain.
         if MiniMaxH3GeneratedAVMaskedContext is None:
             log.warning("[MuseMinimaxRefineV2] %s: raw_latent_carry_test is on but "
                         "'MiniMaxH3GeneratedAVMaskedContext' isn't registered — no continuity carry applied. "
@@ -400,9 +346,6 @@ def _refine_one_chunk_beta(
             log.info("[MuseMinimaxRefineV2] %s raw-latent carry: requested %d frames, trim=%d frames",
                       log_label, int(carry_length), carry_trim_frames)
     elif carry_images is not None and carry_images.shape[0] > 0 and MiniMaxH3GeneratedAVMaskedContext is not None:
-        # Fallback — V1.3's original always-on pixel-VAE carry, unchanged. Used
-        # whenever raw_latent_carry_test is off, same "off behaves as before"
-        # convention the Beta Director's own toggles follow.
         carry_n = align_frame_count(min(int(carry_length), int(carry_images.shape[0])))
         tail_pixels = carry_images[-carry_n:]
         tail_video_latent = _unpack_node_result(_execute_comfy_node(
@@ -455,17 +398,6 @@ def _refine_one_chunk_beta(
 
 
 class MuseMinimaxRefineV2:
-    """Finishes a Seed Hunt candidate scouted by MuseMinimaxDirectorV1_2TwoStageBeta
-    (two_stage_seed_hunt_latent_only=True) at full resolution, using the SAME upscale
-    method (MinimaxH3LatentUpscaler3D) and the SAME stronger continuity mechanism
-    (raw_latent_carry_test) that node's own non-latent-only finishing pass uses —
-    see this file's own module docstring for the full reasoning. model/first_frame/
-    last_frame are all optional — auto-picked up from whatever the Beta Director
-    embedded on the chosen candidate_N_latent, same convention V1.3 already uses.
-    ref_audio_1/2/3 are NOT auto-embedded (unlike a single keyframe pair, up to
-    three distinct audio clips can't ride cleanly inside one latent dict) — wire
-    these explicitly from the Beta Director's own ref_audio_1_used/2_used/3_used
-    outputs."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -488,11 +420,6 @@ class MuseMinimaxRefineV2:
                     "fidelity, but reference tokens ride every sampling step so it's several times slower."}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff,
                     "tooltip": "Must match the seed the chosen candidate was actually generated with."}),
-                # [2026-09-06] Hidden from the panel as of this date — see the JS
-                # file's own comment. This value is no longer read; the real total is
-                # restored from the candidate's own embedded _muse_steps_used instead
-                # (falls back to this only for a pre-2026-09-06 candidate that never
-                # had that key saved on it).
                 "steps": ("INT", {"default": 8, "min": 1, "max": 100,
                     "tooltip": "Hidden — the real value is restored automatically from "
                     "the chosen candidate's own Stage-1 generation."}),
@@ -572,13 +499,6 @@ class MuseMinimaxRefineV2:
             return (blocker, blocker)
 
         embedded = chosen_latent if isinstance(chosen_latent, dict) else {}
-        # Prefer the disk-backed checkpoint name over an embedded live model object —
-        # see the Director's own note on _muse_model_checkpoint_name for why: a live
-        # model riding in the candidate is exactly what ComfyUI's cache discards first,
-        # forcing a full re-scout the moment a candidate gets picked. Reload from the
-        # checkpoint name here instead, the same way everything else about a candidate
-        # already comes from disk. _muse_model_used stays as a fallback for candidates
-        # that couldn't determine a checkpoint name (or were scouted before this fix).
         resolved_model = None
         _checkpoint_name = embedded.get("_muse_model_checkpoint_name")
         if _checkpoint_name:
@@ -651,32 +571,15 @@ class MuseMinimaxRefineV2:
                 return (blocker, blocker)
             saved = _load_scout_chunk(chunk_path)
             saved_latent = saved["latent"]
-            # New V1.2B candidates carry their real Seed Hunt seed and Stage-1 split
-            # on the latent itself; widget values remain fallbacks for older candidates.
             latent_meta = saved_latent if isinstance(saved_latent, dict) else {}
             resolved_seed = int(latent_meta.get("_muse_seed_used", embedded.get("_muse_seed_used", seed)))
             resolved_first_pass_steps = int(latent_meta.get(
                 "_muse_first_pass_steps_used",
                 embedded.get("_muse_first_pass_steps_used", two_stage_first_pass_steps),
             ))
-            # [2026-09-06] Confirmed real bug, not a guess: this node used to rebuild
-            # the full sigma schedule from ITS OWN "steps" widget while only restoring
-            # the split POINT (resolved_first_pass_steps) from the candidate — if the
-            # widget didn't happen to match what the candidate was actually generated
-            # with, the remaining schedule this node continued the Stage-1 latent
-            # against was simply wrong. Confirmed directly to produce audible garbled
-            # audio right at the Stage-2 continuation seam (Director steps=10 vs this
-            # node's own steps=8 reproduced it twice; matching them fixed it
-            # immediately). Restoring the real total the same way seed/first-pass-steps
-            # already are makes this correct regardless of the widget's value.
             resolved_steps = int(latent_meta.get(
                 "_muse_steps_used", embedded.get("_muse_steps_used", steps),
             ))
-            # Match the normal sequential two-stage path: once a refined predecessor
-            # exists, its actual high-resolution final frame is the continuation
-            # chunk's Stage-2 first-frame anchor. The scout bundle's saved first_frame
-            # came from the low-resolution Stage-1 preview and can disagree subtly
-            # with the refined carry, causing geometry/exposure to reform at the seam.
             chunk_first = (
                 carry_images[-1:]
                 if chunk_idx > 0 and carry_images is not None and carry_images.shape[0] > 0

@@ -1,4 +1,3 @@
-// RunPod examples carry named values because older positional exports can drift.
 import { app } from '../../scripts/app.js';
 app.registerExtension({
   name: 'Muse.RunPod.NamedWidgets',

@@ -7,9 +7,7 @@ import shutil
 import sys
 import tempfile
 
-# Exact core used by the successful local two-chunk audio test.
 CORE_REVISION = '0df64eb242b7c5759c3e86afd5d1846d923b1033'
-# Observed RunPod template snapshot: full checkout, but unrelated upstream history.
 TEMPLATE_SNAPSHOTS = {'700a8f6669607a599c1834723f4c006418b5e3fe'}
 REQUIRED = {
     'comfy/model_base.py': ('model_type=ModelType.FLOW_AV', 'def audio_scale(',
@@ -31,7 +29,6 @@ def missing_support(root):
 
 
 def ensure_core(root):
-    """Keep compatible cores; fast-forward clean official older cores only."""
     if not missing_support(root):
         print('ComfyUI MiniMax FLOW_AV audio support: present.')
         return
@@ -55,12 +52,9 @@ def ensure_core(root):
     print('Updating ComfyUI audio support:', previous, '->', CORE_REVISION)
     git('fetch', 'origin', CORE_REVISION)
     if previous in TEMPLATE_SNAPSHOTS:
-        # Retain the template commit even when its HEAD was already detached.
         recovery = 'refs/muse-core-before/' + previous
         git('update-ref', recovery, previous)
         print('Retained original core at', recovery)
-        # Template images can ship upstream example/config files as ignored or
-        # untracked files. Preserve only exact target-file collisions, not folders.
         tracked = set(git('ls-files', '-z').split('\0'))
         target_files = git('ls-tree', '-r', '--name-only', '-z', CORE_REVISION).split('\0')
         collisions = []
@@ -90,7 +84,6 @@ def ensure_core(root):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(path), str(destination))
                     moved.append((path, destination))
-            # Still refuse other collisions; never force overwrites or reset.
             git('checkout', '--detach', '--no-overwrite-ignore', CORE_REVISION)
         except Exception:
             for path, saved in reversed(moved):
@@ -100,7 +93,6 @@ def ensure_core(root):
                 print('Update stopped. Unrestored preserved files, if any, remain at', backup)
             raise
     else:
-        # Unknown divergent histories still stop rather than switching arbitrarily.
         git('merge', '--ff-only', CORE_REVISION)
     missing = missing_support(root)
     if missing:
@@ -120,7 +112,6 @@ def main():
         constraints = Path(tmp) / 'constraints.txt'
         constraints.write_text(''.join(f'{k}=={v}\n' for k, v in protected.items()), encoding='utf-8')
         ensure_core(root)
-        # Also run on retry: a previous source update may have succeeded before pip failed.
         subprocess.run([sys.executable, '-m', 'pip', 'install', '-c', str(constraints),
                         '-r', str(root / 'requirements.txt')], check=True)
     for name, version in protected.items():

@@ -1,61 +1,3 @@
-"""
-Muse Minimax Director — an all-in-one timeline-driven Director node for MiniMax H3,
-matching MuseDirectorSamplerV10Final's own philosophy: take the real models as inputs
-(so they stay fully swappable upstream — this node never loads a checkpoint itself),
-run the whole pipeline internally, hand back ready-to-use frames + audio. Outputs raw
-IMAGE + AUDIO (not the newer VIDEO type) so it wires straight into a standard Video
-Combine node, same as the rest of this project's other Director workflows.
-
-Internally this chains exactly the nodes the official H3 reference template uses,
-verified against the real source (comfy_extras/nodes_minimax_h3.py) rather than
-guessed: conditioning via MiniMaxH3ReferenceToVideo or MiniMaxH3ImageToVideo depending
-on mode, MiniMaxH3SigmaShift on the model, RandomNoise -> BasicGuider -> KSamplerSelect
--> BasicScheduler -> SamplerCustomAdvanced -> VAEDecode + VAEDecodeAudio.
-
-Two real, confirmed facts worth being explicit about:
-  - There is no negative/CFG conditioning anywhere in H3's own reference pipeline — it
-    uses BasicGuider, which only ever takes one conditioning input. That's not a gap
-    in this node, it's how the model is actually set up to run.
-  - Both conditioning nodes build a joint audio+video latent internally regardless of
-    mode, so audio_vae is required for final decode in both Reference and First/Last
-    Frame mode, even though First/Last Frame mode never encodes reference audio.
-
-Resolution matches the real ResolutionSelector node exactly (aspect_ratio x megapixels,
-rounded to `multiple`) rather than a fixed table, since H3 documents six real supported
-aspect ratios, not just 16:9.
-
-CHUNKING: H3 is only trained/reliable up to ~15s per call (its own node source flags
-longer as untested). Same situation the LTX Director's own chunking system existed to
-solve — that was never native to LTX either, it was Muse's own orchestration on top.
-Ported here the same way: split the requested total duration into chunk_duration_seconds
-pieces (the final chunk absorbs whatever's left over, so it may be shorter — chunks are
-NOT evenly redistributed, so a 10s chunk size actually gives 10s chunks, not some other
-number), run one real H3 call per chunk, and carry continuity from chunk to chunk.
-
-In Reference mode, continuity is two-pronged, both confirmed against the real
-MiniMaxH3ReferenceToVideo node source rather than assumed:
-  - Video: `ref_videos` accepts up to 3 reference *clips*, not just a still frame, so
-    continuation chunks feed the previous chunk's own output back in as a reference
-    video (slot 0, reserved) alongside any character/background images.
-  - Audio: the previous chunk's own decoded audio (last ~4s) is fed back in too, via
-    `ref_audios` slot 0 — otherwise each chunk invents its own score/ambience from
-    scratch with zero awareness of what the previous chunk sounded like, producing an
-    audible hard reset between chunks (observed directly in an early test render).
-Both carried-over references get an explicit instruction appended to the prompt telling
-the model to continue seamlessly (no cut, no new piece of music) rather than treating
-the carry-over clips as just more generic reference material — a bare reference without
-that instruction doesn't reliably read as "keep going from here" on its own.
-
-First/Last Frame mode doesn't have a reference-clip mechanism at all, so its
-continuation falls back to the previous chunk's last decoded frame as the next chunk's
-first_frame, same idea as LTX's carry-frame (no equivalent audio carry-over exists for
-this mode either — that model variant never encodes reference audio at all).
-
-CUT blocks in the timeline are a prompt-authoring convenience (H3 has no chunk concept
-in its own single-call architecture) — but they now double as the chunk-bucketing input:
-each CUT's proportional position along the total duration decides which real chunk call
-it gets compiled into, based on its own start time crossing a chunk boundary.
-"""
 
 import base64
 import io as _io
@@ -90,8 +32,6 @@ import node_helpers
 log = logging.getLogger(__name__)
 
 
-# ── Lip Sync long-form project storage ─────────────────────────────────────
-# Projects live outside temp/output so a reboot does not invalidate a resume.
 def _long_form_root():
     root = os.path.join(folder_paths.get_user_directory(), "MuseMinimaxDirector", "long_form_projects")
     os.makedirs(root, exist_ok=True)
@@ -225,13 +165,6 @@ def _save_long_form_progress(project_id, completed_chunk, latent, tail_frames, g
     project["updated_at"] = __import__("datetime").datetime.now().isoformat(timespec="seconds")
     _atomic_json(os.path.join(directory, "project.json"), project)
 
-# ── Character-analysis backend route ────────────────────────────────────────
-# Self-contained (no dependency on any other Muse package) so Analyze works for
-# anyone who installs just this repo. Tuned specifically for MiniMax H3's
-# <Subject N> sentence format: a short identity noun phrase, a comma, then a
-# detail clause of distinguishing features — matching the official guide's own
-# "<Subject N> is the young woman in <Picture N>, with long dark hair..." style
-# directly, rather than a generic caption that then has to be reshaped.
 
 _MUSE_MINIMAX_PROVIDER_DEFAULTS = {
     "ollama": {"url": "http://127.0.0.1:11434", "model": "huihui_ai/qwen3.5-abliterated:2b"},
@@ -279,11 +212,7 @@ def _muse_minimax_resolve_provider(data):
     return provider, base_url, model
 
 
-# Shared by the per-image Analyze route and the Prompt Gen (generate_scene_prompt)
-# route below — one HTTP-calling implementation per provider, not two copies that
-# could quietly drift apart.
 async def _muse_minimax_call_vlm(provider, base_url, model_name, system_prompt, image_b64_list):
-    """Returns (ok: bool, text_or_error: str)."""
     import aiohttp
 
     cleaned_b64_list = []
@@ -318,11 +247,6 @@ async def _muse_minimax_call_vlm(provider, base_url, model_name, system_prompt, 
                 payload = {
                     "model": model_name,
                     "messages": [{"role": "user", "content": content}],
-                    # Gemini 2.5 models "think" by default, and in this OpenAI-compatible
-                    # endpoint those thinking tokens count against max_tokens along with the
-                    # visible output — reasoning_effort: none turns that off (this is a
-                    # structured format-following task, not one that benefits from chain of
-                    # thought), and a bigger budget than before leaves real headroom either way.
                     "max_tokens": 4096, "stream": False, "reasoning_effort": "none",
                 }
                 headers = {"Authorization": f"Bearer {api_key}"}
@@ -365,17 +289,6 @@ async def _muse_minimax_call_vlm(provider, base_url, model_name, system_prompt, 
     return True, generated_text
 
 
-# 2026-09-04: separate from _MUSE_MINIMAX_ANALYZE_PROMPT on purpose — that one
-# is tuned to output a single identity+detail sentence about ONE main subject
-# (a person, or a place if no person dominates), which is the wrong shape here:
-# for a frame that already has a person AND an environment both meaningfully in
-# it, that prompt would just describe the person and skip the layout entirely.
-# This is for establishing scene anchors — real-world confirmed guidance (both
-# MiniMax's own prompting docs and general video-composition research) that
-# grounding an existing scene's layout in text before describing new content
-# helps place that new content correctly, distinct from (and not contradicted
-# by) tonight's separate finding that describing motion H3 can already see
-# doesn't add much — this is a placement/reasoning task, not a reproduction one.
 _MUSE_MINIMAX_SCENE_ANCHOR_PROMPT = (
     "Look at this image, a single frame from a video. Write a short paragraph (2-4 sentences) "
     "establishing the scene as it already exists, for someone about to describe a new person or "
@@ -451,51 +364,16 @@ MODE_REFERENCE = "Reference (Omni) — up to 7 images, 3 videos, 3 audio"
 MODE_FIRST_LAST = "First/Last Frame — zero, one, or two frame images"
 MODE_HYBRID = "Hybrid — First/Last Frame + References"
 
-# Chunk-to-chunk continuity only — see the assignment site for why. The stock
-# MiniMaxH3ReferenceToVideo node silently truncates an oversized ref_video down
-# to its FIRST frame_count frames (comfy_extras/nodes_minimax_h3.py), not the
-# last — confirmed directly from its source. Feeding it a full previous chunk
-# (which can easily run longer than the next chunk's own target length) meant
-# the actual ending of that chunk — the one moment that matters for continuity —
-# was getting silently discarded in favor of its beginning. 48 frames (2s) stays
-# comfortably inside the node's own documented 2-15s valid range for a
-# ref_video, and comfortably under the shortest possible chunk (3s/72 frames),
-# so this trim is always what actually gets used — nothing is left to the
-# node's own truncation behavior. Same "concentrate on the recent transition"
-# principle already proven out as carry_frames in the LTX Director family,
-# ported onto the reference-video mechanism H3 actually has.
 _CHUNK_CONTINUITY_REF_FRAMES = 48
 
-# H3's own video_latent_t() (comfy_extras/nodes_minimax_h3.py) processes video in a
-# special first 5-frame block, then 17-frame blocks after that — and the module's own
-# docstring confirms the injected keyframe/reference latent is "re-injected every step
-# (never denoised)" over that structure. A continuation chunk's first 5+17=22 frames are
-# still substantially shaped by that raw injection rather than the model's own
-# free-running generation, producing a visible transient discontinuity right after the
-# anchor — confirmed directly: a chunk boundary's true last frame and the new chunk's
-# frame ~22 match again, while every frame in between visibly doesn't.
 _KEYFRAME_INJECTION_FRAMES = 22
 
-# The underlying ref_image pool only has 9 slots total (ref_image_0..8, confirmed
-# from MiniMaxH3ReferenceToVideo's own AutogrowMulti definition). On a continuation
-# chunk (chunk 2+) that pool now has to fit THREE things at once, not two: the
-# character references, the last-frame continuity anchor, and this chunk's own
-# Location image — anchor and Location deliberately coexist rather than one
-# replacing the other (see chunk_ref_images below), so both always need a slot.
-# Chunk 1 never needs the anchor (no predecessor yet), so its own ceiling is
-# characters + Location = 8 — looser than every later chunk's characters + anchor +
-# Location = 9. The binding constraint is the tighter one: 7 characters, always,
-# so continuation chunks never silently overflow the pool and drop something.
 MAX_CHARACTER_SLOTS = 8
 ASPECT_RATIO_OPTIONS = [a.value for a in AspectRatio]
-# Spacing between Seed Hunt's 4 candidate passes' base seeds — large enough to never
-# collide with the small per-chunk `+chunk_idx` offset already applied inside a pass.
 SEED_HUNT_SEED_STRIDE = 1_000_003
 
 
 def _execute_comfy_node(node_class, **kwargs):
-    """Invoke a ComfyUI node's main entrypoint, whether it is a comfy_api io.ComfyNode
-    (classmethod 'execute') or a legacy node (instance method named by FUNCTION)."""
     if hasattr(node_class, "execute"):
         return node_class.execute(**kwargs)
     fn_name = getattr(node_class, "FUNCTION", None)
@@ -506,7 +384,6 @@ def _execute_comfy_node(node_class, **kwargs):
 
 
 def _unpack_node_result(out):
-    """Normalise a node return (io.NodeOutput, tuple, list or dict) into a tuple of outputs."""
     if out is None:
         return ()
     for attr in ("result", "args", "values", "outputs"):
@@ -527,13 +404,6 @@ def _unpack_node_result(out):
 
 
 def _copy_av_latent_to_cpu(latent: dict):
-    """Keep only a detached CPU copy of an H3 AV latent for next-chunk context.
-
-    Lip Sync's two-stage continuation needs the previous final high-resolution
-    latent, but retaining it on the GPU would defeat the Director's aggressive
-    per-chunk VRAM cleanup. Extra latent metadata and masks are intentionally not
-    carried; the song-context node needs only the two sample streams.
-    """
     samples = latent["samples"]
     if hasattr(samples, "unbind"):
         parts = list(samples.unbind())
@@ -559,20 +429,6 @@ def _resolve_resolution(aspect_ratio: str, megapixels: float, multiple: int):
 
 
 def _fit_image_to_target(tensor: torch.Tensor, target_w: int, target_h: int, method: str) -> torch.Tensor:
-    """Resizes an [N,H,W,C] IMAGE tensor to exactly (target_h, target_w) ourselves,
-    using one of three standard fit strategies, rather than leaving an aspect-ratio
-    mismatch to whatever H3's own internal preprocessing happens to do (observed
-    directly: it silently stretches/distorts rather than cropping).
-      - crop: scale up to fully cover the target, then center-crop the excess — no
-        distortion, no bars, but can crop off the edges of a person/scene on a big
-        aspect-ratio swing
-      - pad: scale down to fully fit within the target, then pad with black bars —
-        never crops anything, but the bars themselves become visible reference content
-      - stretch: resize straight to the target dimensions, ignoring aspect ratio —
-        matches H3's own old implicit behavior, now done deterministically by us
-    Used for character/background reference images and First/Last Frame's locked
-    frame images — not reference videos, which H3 handles with its own separate
-    ref_image_size resolution logic."""
     if tensor is None:
         return None
     if str(method or "").strip().lower() == "original":
@@ -601,8 +457,6 @@ def _fit_image_to_target(tensor: torch.Tensor, target_w: int, target_h: int, met
 
 
 def _fit_reference_image(tensor: torch.Tensor, target_w: int, target_h: int, fit: str) -> torch.Tensor:
-    """Apply a reference card's own fit policy. Original deliberately leaves the
-    source untouched so H3 receives the complete reference at its native aspect."""
     fit = str(fit or "original").strip().lower()
     if fit == "original":
         return tensor
@@ -628,12 +482,6 @@ def _load_image_source(b64_or_url: str, filename: str = "") -> torch.Tensor:
 
 
 def _load_character_image(entry: dict):
-    """Character/background reference images upload through the same mechanism as
-    ref_video/ref_audio (a small file-path string in timeline_data), not embedded
-    base64 — embedding full images inline blew past the browser's per-entry workflow
-    draft-autosave budget (~750KB in the wild), silently losing unsaved edits every
-    time the workflow was left and returned to. Falls back to legacy inline base64
-    for character cards saved before this change."""
     if entry.get("file"):
         file_path = _resolve_path(entry["file"])
         if not file_path or not os.path.exists(file_path):
@@ -661,21 +509,10 @@ def _parse_timeline(timeline_data: str) -> dict:
     data.setdefault("chunks", [])
     data.setdefault("refVideos", [])
     data.setdefault("refAudios", [])
-    # Location redesign: a single global `background` (JS still writes this key
-    # on very old saves) plus Hybrid-mode-only `hybridFirstFrame`/`hybridLastFrame`
-    # became a real per-chunk `locations` list and independent
-    # firstFrameImage/lastFrameImage shared by both First/Last Frame and Hybrid
-    # modes. Migrate once here so an old saved timeline_data still renders
-    # correctly: the old background image becomes location slot 0 pinned to
-    # chunk 1 — carrying forward to every later chunk exactly like it always
-    # implicitly did before this redesign.
     data.setdefault("locations", [])
     legacy_bg = data.get("background")
     if not data["locations"] and legacy_bg and (legacy_bg.get("file") or legacy_bg.get("image_b64")):
         data["locations"] = [{**legacy_bg, "chunk": 1}]
-    # Migrate only when the modern key does not exist at all. An explicit empty
-    # object means the user deliberately cleared that frame in the current UI;
-    # treating it as falsy used to resurrect stale hybridFirst/LastFrame data.
     if "firstFrameImage" not in data:
         legacy_first = data.get("hybridFirstFrame")
         data["firstFrameImage"] = (
@@ -695,10 +532,6 @@ def _parse_timeline(timeline_data: str) -> dict:
 
 
 def _resolve_path(rel: str) -> str:
-    """Reference video/audio clips are uploaded through ComfyUI's own /upload/image
-    endpoint (works for any file type despite the name) into the input dir, same
-    mechanism LTX Director's audio/video tracks already use — so the same multi-base
-    fallback lookup applies here."""
     if not rel:
         return ""
     input_dir = folder_paths.get_input_directory()
@@ -711,46 +544,12 @@ def _resolve_path(rel: str) -> str:
 
 
 def _load_ref_video_tensor(entry: dict, max_frames: int = 200):
-    """Decodes the [trimStartSec, trimEndSec) window of an uploaded reference video
-    clip into an IMAGE tensor of frames, for H3's ref_videos input.
-
-    CORRECTED 2026-09-04: max_frames used to be a flat, unconditional 200-frame
-    ceiling regardless of the requested trim window or the source video's own fps
-    — confirmed the real root cause of an hours-long "the reference motion is only
-    followed for the first few seconds, then drifts" investigation. A 30fps source
-    trimmed to 10s needs 300 frames to cover the window; the old flat cap silently
-    stopped decoding at 200 frames (~6.67s), so the back third of every reference
-    video ever used here was simply never loaded into the tensor H3 received, no
-    matter what else (prompt wording, retention level, sampling settings, chunk
-    duration) got changed around it — none of those could have fixed it, since the
-    actual reference data was already incomplete before any of them came into
-    play. Now computes how many frames are actually needed to cover the requested
-    trim window at the source's own real fps, with a small margin for seek/decode
-    imprecision, instead of a flat number. Falls back to the old default only when
-    no explicit trim end is set (whole-rest-of-file) or the source fps can't be
-    read — bounded by a generous emergency ceiling so a mistaken very-long trim
-    can't try to decode an unbounded number of frames into memory.
-    """
     file_path = _resolve_path(entry.get("file", ""))
     if not file_path or not os.path.exists(file_path):
         log.warning("[MuseMinimaxDirector] Reference video not found: %s", entry.get("fileName", entry.get("file", "")))
         return None
     start_sec = float(entry.get("trimStartSec", 0) or 0)
     end_sec = entry.get("trimEndSec")
-    # CORRECTED 2026-09-04, second pass: the stock MiniMaxH3ReferenceToVideo node
-    # (comfy_extras/nodes_minimax_h3.py) treats whatever frames it's handed as an
-    # already-correctly-timed 24fps sequence — it does its own further truncation
-    # to `frame_count` (the target chunk's own frame count at 24fps) and VAE-
-    # encodes the result with no real-time-aware resampling at all. So just
-    # decoding "enough native-fps frames to cover the trim window" (the first pass
-    # at this fix) still isn't right for a source that isn't already 24fps: a
-    # 30fps clip's frames are 1/30s apart, not 1/24s, so the stock node's own
-    # truncation would both cut off short of the real window AND play the result
-    # back slower than the real reference (more raw frames packed into what H3
-    # treats as a shorter span of time). Resampling here to a genuine 24fps grid,
-    # driven by each decoded frame's real timestamp rather than the source's
-    # declared frame count, fixes both at once and is correct regardless of
-    # whether the source is 24, 30, or 60fps, or has an unreliable/variable rate.
     TARGET_FPS = 24.0
     frame_interval = 1.0 / TARGET_FPS
     frames = []
@@ -759,9 +558,6 @@ def _load_ref_video_tensor(entry: dict, max_frames: int = 200):
             stream = container.streams.video[0]
             stream.thread_type = "AUTO"
             if end_sec is not None:
-                # +8 frames of margin: seek isn't frame-exact, and this stays
-                # generous well above H3's own documented 15s ref_video ceiling —
-                # only ever bites on a mistaken/corrupt case, never a real trim.
                 hard_cap = min(1800, int((float(end_sec) - start_sec) * TARGET_FPS) + 8)
             else:
                 hard_cap = max_frames
@@ -781,10 +577,6 @@ def _load_ref_video_tensor(entry: dict, max_frames: int = 200):
                     continue
                 if end_sec is not None and frame_time > float(end_sec):
                     break
-                # Emit this decoded frame for every 24fps target slot it covers —
-                # normally one, but if the source's own fps is below 24, the same
-                # frame correctly gets reused for more than one target slot rather
-                # than the output silently running short.
                 while frame_time >= next_target_time - 1e-6:
                     frames.append(frame.to_ndarray(format="rgb24"))
                     next_target_time += frame_interval
@@ -802,8 +594,6 @@ def _load_ref_video_tensor(entry: dict, max_frames: int = 200):
 
 
 def _load_ref_audio_clip(entry: dict, target_sr: int = 44100):
-    """Decodes the [trimStartSec, trimEndSec) window of an uploaded reference audio
-    clip into an AUDIO dict, for H3's ref_audios input."""
     file_path = _resolve_path(entry.get("file", ""))
     if not file_path or not os.path.exists(file_path):
         log.warning("[MuseMinimaxDirector] Reference audio not found: %s", entry.get("fileName", entry.get("file", "")))
@@ -824,7 +614,7 @@ def _load_ref_audio_clip(entry: dict, target_sr: int = 44100):
                 clip_frames.append(torch.from_numpy(rf.to_ndarray()))
         if not clip_frames:
             return None
-        waveform = torch.cat(clip_frames, dim=1)  # [2, samples]
+        waveform = torch.cat(clip_frames, dim=1)
         start_sample = max(0, min(int(start_sec * target_sr), waveform.shape[1]))
         end_sample = waveform.shape[1] if end_sec is None else max(start_sample, min(int(float(end_sec) * target_sr), waveform.shape[1]))
         trimmed = waveform[:, start_sample:end_sample]
@@ -837,28 +627,6 @@ def _load_ref_audio_clip(entry: dict, target_sr: int = 44100):
 
 
 def _build_character_subjects(tdata: dict, target_w: int, target_h: int, resize_method: str):
-    """Character reference images become both H3's ref_images (dense fill-order
-    Picture tags, same rule as before — MiniMaxH3ReferenceToVideo assigns <Picture N>
-    purely by iteration order over ref_images.values(), confirmed from its own
-    source) AND <Subject N> definitions citing them. Per MiniMax's own reference-mode
-    prompt guide, an image used only to define a character's appearance should NOT
-    get its own standalone <Picture N> entry in the prompt — it belongs inside a
-    <Subject N> definition instead ("cite the image source inside the corresponding
-    <Subject N> definition"). Background is handled separately per-chunk in execute()
-    (its slot gets replaced by a continuity-anchor Picture on continuation chunks),
-    so it isn't part of this function.
-
-    Returns (ref_images, subject_lines, retention_meta, subject_number_by_char_index).
-    subject_number_by_char_index maps a raw characters[] index -> its assigned
-    <Subject N> number, used to resolve which subject a CUT's speakerCharIdx refers
-    to for (Sx) speaker tagging. retention_meta is (subject_n, picture_n, retention)
-    tuples rather than pre-formatted text — the per-chunk loop fills in an accurate
-    "(present throughout)" vs "(appears in [Shot N], ...)" presence clause once it
-    knows which shots each subject's tag actually appears in for that chunk (a
-    character introduced only from Shot 2 onward must not be asserted as present
-    throughout the whole chunk). target_w/target_h/resize_method fit every loaded
-    image to the output resolution ourselves via _fit_image_to_target, rather than
-    leaving aspect-mismatched references to whatever H3 does with them internally."""
     characters = tdata.get("characters", [])[:MAX_CHARACTER_SLOTS]
 
     ref_images = {}
@@ -890,15 +658,6 @@ def _build_character_subjects(tdata: dict, target_w: int, target_h: int, resize_
 
 
 def _resolve_location_for_chunk(locations: list, chunk_number: int):
-    """Picks which Location image applies to a given chunk (1-indexed). Each
-    entry in `locations` carries its own `chunk` field — the entry assigned to
-    exactly this chunk wins; otherwise the most recent EARLIER assignment carries
-    forward (e.g. chunk 3 with no Location of its own reuses whatever chunk 1 or
-    2 last set), same carry-forward convention already used for style_line/
-    overall_soundscape/etc. elsewhere in this node. Falls back to the first
-    location in list order if nothing has been assigned at or before this chunk
-    yet — shouldn't normally happen (slot 0 always defaults to chunk 1) but stays
-    sane against an unusual saved timeline."""
     if not locations:
         return None
     best = None
@@ -919,15 +678,6 @@ def _resolve_location_for_chunk(locations: list, chunk_number: int):
 
 
 def _build_keyframe_alignment_line(has_first: bool, has_last: bool, last_shot_num: int, chunk_duration: float) -> str:
-    """Per MiniMax's own base-mode (T2VA/I2VA/FL2VA/L2VA) prompt guide: an opening
-    sentence describing how the <Picture N> keyframe(s) actually align with the
-    target video, exact phrasing per mode. T2VA (neither keyframe present) has no
-    such line at all — the guide says it "begins directly with core fields."
-    <Picture N> numbering here always follows the same order the real
-    MiniMaxH3ImageToVideo node appends images in (first_frame, then last_frame),
-    so this must be called with has_first/has_last reflecting that exact pairing,
-    not a fixed slot assumption — matches the same "dense fill order, not fixed
-    index" rule already used for every other tag-numbering path in this file."""
     end_ts = _format_timestamp(chunk_duration)
     if has_first and has_last:
         return (
@@ -949,13 +699,6 @@ def _build_keyframe_alignment_line(has_first: bool, has_last: bool, last_shot_nu
 
 
 def _build_base_mode_shot_lines(chunk_segments: list, chunk_start_sec: float, dialogue_language: str) -> tuple:
-    """Shot lines for base mode's integrated_multimodal_description section. Base
-    mode has no <Subject N> abstraction at all (no reference-image/character
-    system — only the two keyframe images), so unlike Reference mode there's no
-    tag to attach a (Sx) speaker id to. Per the guide's own "assigned by vocal
-    event order" rule, (Sx) is instead numbered by first appearance among CUTs
-    with exactly one speaker selected, and appended directly after that CUT's own
-    wrapped dialogue. Returns (shot_lines, last_shot_num)."""
     shot_lines = []
     shot_idx = 0
     speaker_assign = {}
@@ -989,11 +732,6 @@ def _build_base_mode_shot_lines(chunk_segments: list, chunk_start_sec: float, di
 
 def _assemble_base_mode_prompt(keyframe_line: str, style_line: str, shot_lines: list,
                                 soundscape_text: str, music_text: str) -> str:
-    """Assembles MiniMax's own three required sections for a single H3 base-mode
-    (T2VA/I2VA/FL2VA/L2VA) generation call: integrated_multimodal_description,
-    overall_soundscape, non_diegetic_music. keyframe_line is the guide's own
-    per-mode Picture-alignment opening sentence — empty for T2VA, which "begins
-    directly with core fields" per the guide, so no placeholder line is emitted."""
     desc_lines = ([keyframe_line] if keyframe_line else []) + ([style_line] if style_line else []) + shot_lines
     parts = []
     if desc_lines:
@@ -1009,13 +747,6 @@ _DECORATIVE_RE = re.compile(r'[~]{2,}|[*_#]+')
 
 
 def _collapse_repeated_punct(m: "re.Match") -> str:
-    """A run of 3 literal periods is a real ellipsis ("...got it.") — a
-    meaningful pause, not decorative repeated punctuation like "!!!" or "??".
-    Collapsing it to a single "." (the old behavior) silently ate the pause
-    out of real dialogue (confirmed directly: "...got it." compiled as
-    ".got it." in a real render). Keep exactly "..." for any run of 3+
-    periods; still collapse everything else (!!!, ??, ,,, .. ) to one char,
-    same as before."""
     ch = m.group(1)
     if ch == '.' and len(m.group(0)) >= 3:
         return '...'
@@ -1023,7 +754,6 @@ def _collapse_repeated_punct(m: "re.Match") -> str:
 
 
 def _format_timestamp(seconds: float) -> str:
-    """MM:SS.mmm, per MiniMax's own shot-marker format ('[Shot N] At MM:SS.mmm, ...')."""
     seconds = max(0.0, seconds)
     minutes = int(seconds // 60)
     remainder = seconds - minutes * 60
@@ -1031,15 +761,9 @@ def _format_timestamp(seconds: float) -> str:
 
 
 def _normalize_dialogue_text(text: str) -> str:
-    """Per the guide's own §5.4 rules: standardize punctuation to basic marks,
-    strip decorative/repeated punctuation, end complete statements with ./?/!."""
     text = text.strip()
     text = _DECORATIVE_RE.sub('', text)
     text = _REPEATED_PUNCT_RE.sub(_collapse_repeated_punct, text)
-    # A quote captured mid-sentence often ends in a comma by normal grammar
-    # (he says, "this must be it," and continues...) — that comma isn't the
-    # dialogue's own terminal punctuation, so strip it before deciding whether
-    # to add one; otherwise it became "...it,." instead of "...it.".
     text = text.rstrip(',').strip()
     if text and text[-1] not in '.!?':
         text += '.'
@@ -1048,9 +772,6 @@ def _normalize_dialogue_text(text: str) -> str:
 
 def _wrap_dialogue(text: str, language: str, speaker_ids: list | None = None,
                    subject_ids: list | None = None, audio_ids: list | None = None) -> str:
-    """Wraps every "..."-quoted span in a CUT's text as <d>[Language] ...</d>,
-    the guide's required dialogue/lyric tag — leaves everything outside quotes
-    (including any <Subject N>/<Picture N>/<Video N>/<Audio N> tags) untouched."""
     quote_index = 0
     def _sub(m):
         nonlocal quote_index
@@ -1062,12 +783,6 @@ def _wrap_dialogue(text: str, language: str, speaker_ids: list | None = None,
                 subject_id = subject_ids[quote_index] if subject_ids is not None and quote_index < len(subject_ids) else None
                 audio_id = audio_ids[quote_index] if audio_ids is not None and quote_index < len(audio_ids) else None
                 if isinstance(subject_id, int) and subject_id > 0:
-                    # Sentence-level speaker controls must bind the visible subject
-                    # to its global speaker ID BEFORE the dialogue. Appending only
-                    # `(Sx)` after `</d>` left H3 free to guess which on-screen
-                    # person owned the voice reference, especially with two similar
-                    # characters. This follows the official Ref2VA structure:
-                    # `<Subject N> (Sx) ... <d>dialogue</d>`
                     if isinstance(audio_id, int) and audio_id > 0:
                         tag = (
                             f"<Subject {subject_id}> (S{speaker_id}), using the voice timbre "
@@ -1076,8 +791,6 @@ def _wrap_dialogue(text: str, language: str, speaker_ids: list | None = None,
                     else:
                         tag = f"<Subject {subject_id}> (S{speaker_id}): {tag}"
                 else:
-                    # First/Last Frame mode has no Subject abstraction, so preserve
-                    # its existing event-order speaker marker.
                     tag += f" (S{speaker_id})"
         quote_index += 1
         return tag
@@ -1088,9 +801,6 @@ _SUBJECT_TAG_RE = re.compile(r'<Subject (\d+)>')
 
 
 def _find_subject_shot_appearances(chunk_segments: list) -> dict:
-    """Scans each non-empty CUT's own text for every literal <Subject N> tag the
-    user typed, recording which [Shot k] (1-indexed, matching detailed_description's
-    own numbering) each subject actually appears in for this chunk."""
     appearances = {}
     shot_num = 0
     for seg in chunk_segments:
@@ -1107,10 +817,6 @@ def _find_subject_shot_appearances(chunk_segments: list) -> dict:
 
 
 def _presence_phrase(subject_n: int, appearances: dict, total_shots: int) -> str:
-    """"(present throughout)" only when a subject's tag genuinely appears in every
-    shot of the chunk — otherwise the guide's own "(appears in [Shot N], ...)" format,
-    so a character introduced partway through (e.g. entering in Shot 2) isn't
-    misrepresented as present from the start."""
     shots = appearances.get(subject_n, [])
     if not shots:
         return "(referenced in this shot)"
@@ -1120,9 +826,6 @@ def _presence_phrase(subject_n: int, appearances: dict, total_shots: int) -> str
 
 
 def _seg_speaker_indices(seg: dict) -> list:
-    """A CUT's speaking characters — the current multi-select field, with a
-    fallback to the older single-speaker field for timelines saved before the
-    multi-speaker redesign."""
     idxs = seg.get("speakerCharIdxs")
     if isinstance(idxs, list) and idxs:
         return idxs
@@ -1131,7 +834,6 @@ def _seg_speaker_indices(seg: dict) -> list:
 
 
 def _seg_dialogue_speaker_indices(seg: dict):
-    """Speaker Ref index for each quoted span, or None for a legacy CUT."""
     entries = seg.get("dialogueSpeakers")
     if not isinstance(entries, list):
         return None
@@ -1143,7 +845,6 @@ def _seg_dialogue_speaker_indices(seg: dict):
 
 
 def _seg_all_speaker_indices(seg: dict) -> list:
-    """Unique speakers used by per-line assignments, with legacy fallback."""
     line_idxs = _seg_dialogue_speaker_indices(seg)
     if line_idxs is None:
         return _seg_speaker_indices(seg)
@@ -1151,10 +852,6 @@ def _seg_all_speaker_indices(seg: dict) -> list:
 
 
 def _build_summary_sentence(subject_tags: list, video_continuity_tag: str, carry_audio_tag: str) -> str:
-    """One plain-English sentence naming the chunk's subjects — sits after the
-    bracketed task-type prefix in the summary section. Deliberately simple
-    connective prose; the structural elements (tags, section, task-type bracket)
-    are what the model was actually trained against, not exact phrasing."""
     if not subject_tags:
         base = "The target video follows the shot description below."
     elif len(subject_tags) == 1:
@@ -1178,43 +875,8 @@ _CHUNK_OVERRIDE_HEADER_RE = re.compile(
 
 
 def _select_chunk_from_prompt_override(prompt_override: str, chunk_idx: int, num_chunks: int) -> str:
-    """Only ever called from inside the use_prompt_override branch in execute() —
-    structurally cannot run, let alone change anything, when that toggle is off,
-    since the normal timeline-compiled chunk_prompt is already assigned earlier
-    in the same per-chunk loop and this function is never reached in that case.
-
-    Confirmed 2026-09-03: as originally written, use_prompt_override applied the
-    exact same literal string to every chunk of a multi-chunk render — there was
-    no way to give chunk 2 different text from chunk 1 through the socket. This
-    lets one prompt_override string carry different text per chunk instead, by
-    splitting on a '--- Chunk N/M ...' header line, one per chunk. Fully
-    backward-compatible: a prompt_override with no such header — the only
-    pattern that worked before this was added — is returned unchanged,
-    identically for every chunk, exactly as before.
-
-    CORRECTED 2026-09-03 (same day, real render test): the first version of this
-    matcher required an exact closing '--- Chunk N/M (~Xs) ---' shape via one
-    big anchored regex — it silently matched nothing at all against Andy's real
-    pasted override text (confirmed via the compiled_prompt output: both
-    chunks' full text, headers included, got duplicated into every chunk —
-    the exact symptom of the fallback firing when it shouldn't). Root cause
-    not fully isolated (likely dash-character or line-ending variance from
-    however the text reached the ComfyUI widget), so the fix is to stop
-    depending on the closing shape at all: match per LINE, only on the
-    OPENING '--- Chunk N/M' — any run of 2+ dash-like characters (plain
-    hyphen or a Unicode dash variant), 'Chunk', the two numbers — and ignore
-    whatever else is on that line (duration suffix, closing dashes, or
-    nothing). Far more tolerant of exactly the kind of formatting drift that
-    broke the original version.
-
-    When headers ARE present but don't cover every real chunk (e.g. the author
-    only wrote 2 explicit chunks but the render actually has 3), the last
-    provided chunk's text is reused for every chunk beyond that point, with a
-    log warning — better than silently falling back to raw undifferentiated
-    text (which would reintroduce the exact bug this function fixes) or
-    erroring out mid-render."""
     lines = prompt_override.splitlines()
-    header_positions = []  # (line_index, chunk_n)
+    header_positions = []
     for i, line in enumerate(lines):
         m = _CHUNK_OVERRIDE_HEADER_RE.match(line.strip())
         if m:
@@ -1245,9 +907,6 @@ def _select_chunk_from_prompt_override(prompt_override: str, chunk_idx: int, num
 def _assemble_six_section_prompt(subject_lines: list, summary_line: str, retention_lines: list,
                                   style_line: str, shot_lines: list,
                                   soundscape_text: str, music_text: str) -> str:
-    """Assembles MiniMax's own six required sections, in their required order, for
-    a single H3 Reference (Omni) mode generation call: subject_definitions, summary,
-    retention_analysis, detailed_description, overall_soundscape, non_diegetic_music."""
     parts = []
     if subject_lines:
         parts.append("subject_definitions:\n" + "\n".join(subject_lines))
@@ -1264,26 +923,6 @@ def _assemble_six_section_prompt(subject_lines: list, summary_line: str, retenti
 
 
 def _bucket_segments_into_chunks(tdata: dict, duration_seconds: float, chunk_duration_seconds: float):
-    """Each chunk owns its own independent CUT list now (tdata["chunks"][i]["segments"],
-    built by the JS timeline UI's per-chunk sections) — no more auto-splitting one flat
-    CUT list by time-overlap. That auto-split used to duplicate a CUT spanning a chunk
-    boundary verbatim into every chunk it touched, so chunk 2+ read as a repeat of
-    chunk 1 rather than a continuation; giving each chunk its own real, independently
-    authored CUTs fixes that at the source instead of patching the symptom.
-
-    Chunk *boundaries* (bounds/lengths) are computed the same as originally:
-    chunks run chunk_duration_seconds each, in order, with the final chunk
-    absorbing whatever remains, and an under-H3's-~4s-minimum trailing
-    remainder folds into the previous chunk. This MUST stay identical to the
-    JS UI's own _chunkBoundsSeconds, since the chunk sections shown there are
-    meant to be exactly what renders as separate H3 calls.
-
-    Returns (buckets, chunk_lengths, bounds) — chunk_lengths is a list of per-chunk
-    durations in seconds and bounds a list of [start, end] second pairs, both same
-    length as buckets. Each segment gets seg["_abs_start"] stashed on it: its own
-    weight-based position within its chunk, offset by that chunk's own start — an
-    absolute position in the overall timeline, same as a caller computing
-    [Shot N] At MM:SS.mmm would need (seg["_abs_start"] - chunk_start_sec)."""
     chunk_size = max(0.5, chunk_duration_seconds)
     num_chunks = max(1, math.ceil(duration_seconds / chunk_size))
 
@@ -1347,7 +986,7 @@ def _two_stage_snap_upscale_target(cur_h_latent: int, cur_w_latent: int, scale_b
     scale would give it either. Returns (target_h_latent, target_w_latent,
     effective_scale_x, effective_scale_y).
     """
-    latent_alignment = max(1, CANVAS_MULTIPLE // 16)  # 2 latent units = 32px
+    latent_alignment = max(1, CANVAS_MULTIPLE // 16)
 
     def floor_aligned(value):
         return max(latent_alignment, (int(value) // latent_alignment) * latent_alignment)
@@ -1378,48 +1017,14 @@ def _two_stage_snap_upscale_target(cur_h_latent: int, cur_w_latent: int, scale_b
 def _rebuild_keyframe_conditioning_for_stage2(
         positive, vae, chunk_first, chunk_last,
         tgt_w_latent, tgt_h_latent, frame_count, guide_frames=None):
-    """First/Last-Frame and Hybrid mode's keyframe conditioning (minimax_keyframes) is
-    a real VAE-encoded latent baked into `positive` once, at Stage 1's resolution, by
-    MiniMaxH3ImageToVideo or MiniMaxH3HybridRefAndKeyframe — reusing it unchanged after
-    two-stage sampling's mid-run upscale is a genuine resolution mismatch, not a
-    cosmetic one: the model splices this latent directly into the video's own
-    per-frame rows (comfy/ldm/minimax/model.py's
-    `all_video_rows[~img_update] = cond_video_rows`), which needs an exact row-count
-    match to whatever resolution Stage 2 is actually running at. Confirmed as a real,
-    known issue via an independent MiniMax-H3 ComfyUI project (nkxx188/
-    ComfyUI-MiniMaxH3-Easy) that hit and fixed this exact crash the same way: re-resize
-    the ORIGINAL keyframe images (not the existing keyframe latent) to the new
-    resolution and re-encode fresh with the VAE — a full pixel-space re-resize +
-    re-encode, not a latent-space upscale of the already-encoded keyframe.
-
-    No-op (returns `positive` completely untouched) whenever there's no keyframe to
-    rebuild — Reference-mode chunks never have a chunk_first/chunk_last at all, so
-    this never touches Reference mode's own conditioning, and Hybrid mode's separate
-    minimax_refs (reference images/videos/audio) are left alone too — only the
-    keyframe portion is rebuilt, since reference-style conditioning isn't spliced into
-    fixed video rows the same way and has never shown this failure mode (confirmed
-    directly: plain Reference-mode two-stage renders complete fine tonight without any
-    equivalent rebuild for their own reference images).
-    """
     if chunk_first is None and chunk_last is None and not guide_frames:
         return positive
-    # ComfyUI's native MiniMaxH3ImageToVideo conditioning stores
-    # `minimax_keyframes`, but deliberately does not store its resolved frame count.
-    # The Director already owns the exact aligned per-chunk length that created the
-    # latent, so use that authoritative value directly. This also matches Seed Hunt
-    # Refine, which persists and restores the same per-chunk frame count alongside
-    # the original keyframe pixels before rebuilding them at Stage 2 resolution.
     frame_count = int(frame_count)
     if frame_count < 1:
         raise ValueError(f"Invalid Stage 2 keyframe frame_count: {frame_count}")
     tgt_w_px = int(tgt_w_latent) * 16
     tgt_h_px = int(tgt_h_latent) * 16
     new_keyframes = []
-    # Same resize convention MiniMaxH3ImageToVideo/MiniMaxH3HybridRefAndKeyframe
-    # themselves use: first_frame is a plain stretch-to-canvas geometry anchor,
-    # last_frame is an aspect-preserving center-crop follower — matched here so the
-    # Stage 2 re-encode frames identically to how Stage 1's keyframe did, just at the
-    # new resolution.
     if chunk_first is not None:
         img = _resize(chunk_first[:1], tgt_w_px, tgt_h_px, "disabled")
         new_keyframes.append({"resolved_frame_index": 0, "latent": vae.encode(img)})
@@ -1430,24 +1035,14 @@ def _rebuild_keyframe_conditioning_for_stage2(
         img = _resize(image[:1], tgt_w_px, tgt_h_px, "center")
         new_keyframes.append({"resolved_frame_index": int(guide["frame_idx"]), "latent": vae.encode(img)})
 
-    # Deliberately do not re-encode the supplied last frame at Stage 2. Stage 1 has
-    # already used it to shape the trajectory; imposing a fresh high-resolution copy
-    # here caused the generated approach to snap back to the source image near the end.
     return node_helpers.conditioning_set_values(
         positive, {"minimax_keyframes": new_keyframes, "minimax_frame_count": frame_count}
     )
 
 
 def _latent_resize_ref_block(blk, tgt_w_latent, tgt_h_latent):
-    """Legacy-fallback path for one visual minimax_refs block: no original source
-    pixels are available to re-encode fresh, so just latent-space resize the
-    EXISTING (Stage-1-resolution) latent up to the Stage-2 canvas and correct its
-    latent_h/latent_w bookkeeping to match. This keeps the block's own metadata
-    self-consistent and raises its token density, but — unlike a fresh re-encode —
-    cannot recover any detail the Stage-1 encode never captured in the first place.
-    See _rebuild_refs_conditioning_for_stage2's own docstring for the full story."""
     old_samples = blk["latent"]["samples"] if isinstance(blk["latent"], dict) else blk["latent"]
-    is_video = old_samples.dim() == 5  # [B, C, T, H, W] vs a plain image latent's [B, C, H, W]
+    is_video = old_samples.dim() == 5
     if is_video:
         b, c, t, h, w = old_samples.shape
         flat = old_samples.movedim(2, 1).reshape(b * t, c, h, w)
@@ -1466,59 +1061,10 @@ def _latent_resize_ref_block(blk, tgt_w_latent, tgt_h_latent):
 def _rebuild_refs_conditioning_for_stage2(
         positive, vae, tgt_w_latent, tgt_h_latent, ref_image_size="match",
         chunk_ref_images=None, chunk_ref_videos=None):
-    """Stage 1's minimax_refs visual latents (reference images/videos baked into
-    `positive` once by MiniMaxH3ReferenceToVideo / MiniMaxH3HybridRefAndKeyframe) are
-    real VAE-encoded latents sized relative to Stage 1's generation resolution
-    (nodes_minimax_h3.py: image refs scale by sqrt((width*height)/(w*h)) against the
-    PASSED width/height — Stage 1's, never rebuilt for Stage 2's upscaled canvas).
-    Two-stage sampling's mid-run upscale enlarges the generated video latent but
-    leaves reference conditioning at that lower resolution — real reference detail
-    that Stage 1's lower-resolution encode never captured can't reach Stage 2 no
-    matter how many denoising steps run there. Confirmed via a real two-stage vs
-    single-stage render comparison (2026-09-02): two-stage skin comes out visibly
-    smoother/glossier ("plastic") than single-stage despite using the same
-    reference. This is NOT a RoPE coordinate-scale bug — comfy/ldm/minimax/model.py's
-    _frame_grid area-normalizes each block's own position span by its own
-    sqrt(latent_h*latent_w), so a block's coordinate extent is already invariant to
-    its own resolution — it's a genuine reference-detail/token-density shortfall.
-
-    Reference VIDEOS are deliberately left untouched here: adapt_canvas() (this
-    node's own video-ref sizing function) computes their target canvas purely from
-    the ref video's own width/height, capped at a fixed 768-short-edge/1344*768-area
-    ceiling — it never takes the generation's width/height as an input at all, so
-    re-running a video ref through it at Stage-1 vs Stage-2 dimensions produces the
-    identical result. Only image refs actually depend on the generation canvas
-    (ref_image_size == "match" scales by generation pixel area), so only image refs
-    have a real Stage-1-vs-Stage-2 gap to close.
-
-    Whenever the ORIGINAL reference image pixels used to build this chunk are still
-    in scope (chunk_ref_images — the same dict passed to MiniMaxH3ReferenceToVideo /
-    MiniMaxH3HybridRefAndKeyframe when the chunk was first built), each image ref
-    block is rebuilt from scratch: re-resized to the Stage-2 canvas with the exact
-    same sizing rule that node uses (nodes_minimax_h3.py's own image-ref loop, just
-    resolved against tgt_w_latent/tgt_h_latent*16 instead of Stage 1's width/height)
-    and freshly VAE-encoded. Falls back to _latent_resize_ref_block (a plain latent-
-    space resize of the existing latent) only when no original pixel is available
-    for a given block — logged distinctly, since that path cannot add real detail.
-
-    Audio-reference latents are always carried over completely unchanged — audio has
-    no spatial canvas to mismatch, and re-encoding it again would be wasted, and
-    potentially non-reproducible, work for no benefit. Reference ordering is
-    preserved exactly (blocks are rebuilt in place, one-for-one, never reordered),
-    so <Picture N>/<Video k>/<Audio j> prompt attribution cannot shift.
-
-    No-op (returns `positive` untouched) when there's no minimax_refs to rebuild at
-    all — pure First/Last-Frame chunks never carry any.
-    """
     existing_refs = positive[0][1].get("minimax_refs") if positive else None
     if not existing_refs:
         return positive
 
-    # Original image pixels are consumed by position, in the exact order
-    # MiniMaxH3ReferenceToVideo/MiniMaxH3HybridRefAndKeyframe iterate
-    # chunk_ref_images.values() when building their own ref_blocks — the same
-    # order those blocks were originally appended in, so pairing by position here
-    # reproduces the original image<->block correspondence exactly.
     orig_images = list((chunk_ref_images or {}).values())
     tgt_w_px, tgt_h_px = int(tgt_w_latent) * 16, int(tgt_h_latent) * 16
     img_cursor = 0
@@ -1526,8 +1072,6 @@ def _rebuild_refs_conditioning_for_stage2(
     new_refs = []
     for blk in existing_refs:
         if blk.get("kind") != "image":
-            # Video/audio blocks pass through byte-for-byte unchanged — see this
-            # function's own docstring for why video refs need no Stage-2 rebuild.
             new_refs.append(blk)
             continue
         src = orig_images[img_cursor] if img_cursor < len(orig_images) else None
@@ -1561,35 +1105,11 @@ def _rebuild_refs_conditioning_for_stage2(
 
 
 def _video_only_carry_inject(latent, source_video_samples, carry_n: int):
-    """Backs vae_reencode_carry_video_only_test — a video-only carry variant,
-    proven out and confirmed working (2026-09-03) alongside vae_reencode_carry_test
-    and raw_latent_carry_test; all three are legitimate options now, not test/
-    diagnostic-only scaffolding. Copies ONLY the video-prefix-splice and video-mask math from
-    ComfyUI-H3-Motion-Context-MultiRef's own MiniMaxH3GeneratedAVMaskedContext.prepare()
-    (existing_video_extension.py), rather than calling that node, because that node
-    hard-requires BOTH video and audio streams in source_latent (_streams_from_latent
-    raises "expected joint H3 video+audio latent streams" otherwise) and always
-    overwrites both the audio latent values and its own noise mask whenever it runs —
-    there is no parameter on that node to carry video only. This function leaves the
-    target latent's own audio component and its noise mask completely untouched (H3
-    generates that audio fully fresh, no continuity anchor at all), while reproducing
-    the proven video-carry math exactly, so the video splice this test produces is
-    byte-for-byte the same as the real node would have produced for the video half.
-
-    carry_n is Director's OWN already-snapped frame count (align_frame_count, the
-    same "39/90/141..." grid the real node's own _snap_context_length enforces) —
-    NOT re-derived here, so alignment can never drift from the proven mechanism this
-    test exists to compare against. Built for a real, timed, reproduced symptom:
-    audio degrading right around a chunk boundary and never recovering afterward —
-    see this function's own call sites for the full diagnostic writeup."""
     import comfy.nested_tensor
     parts = latent["samples"].unbind()
     target_video, target_audio = parts[0], parts[1]
     if target_video.ndim == 4:
         target_video = target_video.unsqueeze(0)
-    # Same pixel-run -> latent-temporal-step conversion the real node uses — a valid
-    # H3 pixel run and a valid protected-context run are both 2 mod 5 latent steps,
-    # so this is an exact (not approximate) inverse of align_frame_count's own grid.
     video_steps = 2 + 5 * ((int(carry_n) - 5) // 17)
     out_video = target_video.clone()
     out_video[:, :, :video_steps] = source_video_samples[:, :, -video_steps:].to(
@@ -1599,8 +1119,6 @@ def _video_only_carry_inject(latent, source_video_samples, carry_n: int):
         device=out_video.device, dtype=torch.float32,
     )
     video_mask[:, :, :video_steps] = 0.0
-    # Audio mask left at all-ones (nothing protected) and target_audio passed through
-    # unchanged — this is the literal "untouched" half of the test, not merely unused.
     audio_mask = torch.ones(
         (1, 1, int(target_audio.shape[2]), int(target_audio.shape[3])),
         device=target_audio.device, dtype=torch.float32,
@@ -1622,9 +1140,6 @@ class MuseMinimaxDirector:
                 "vae": ("VAE",),
                 "audio_vae": ("VAE", {"tooltip": "Needed for final audio decode in both modes — H3 always builds a joint audio+video latent internally, even in First/Last Frame mode."}),
                 "aspect_ratio": (ASPECT_RATIO_OPTIONS, {"default": AspectRatio.WIDESCREEN_H.value}),
-                # 0.98 is an official H3 guide value, so the backing Comfy widget
-                # must retain hundredth precision. The custom UI advances through
-                # the exact guide table rather than treating this as a 0.1 range.
                 "megapixels": ("FLOAT", {"default": 0.5, "min": 0.2, "max": 2.0, "step": 0.01}),
                 "multiple": ("INT", {"default": 32, "min": 8, "max": 128, "step": 8, "advanced": True}),
                 "resize_method": (["original", "crop", "pad", "stretch"], {"default": "original", "tooltip":
@@ -1745,37 +1260,6 @@ class MuseMinimaxDirector:
                 "shift_video": ("FLOAT", {"default": 12.0, "min": 0.0, "max": 100.0, "step": 1.0, "advanced": True}),
                 "shift_audio": ("FLOAT", {"default": 3.0, "min": 0.0, "max": 100.0, "step": 1.0, "advanced": True}),
                 "timeline_data": ("STRING", {"default": "{}", "multiline": False}),
-                # Appended after timeline_data (the last pre-existing required widget)
-                # deliberately — ComfyUI restores a saved workflow's widgets_values by
-                # position, not by name, so any new required widget must go at the very
-                # end or every widget after it silently misaligns on old saved workflows.
-                # Replaces the old all-or-nothing seed_hunt toggle, AND the short-lived
-                # independent-per-candidate booleans that replaced it in turn — those
-                # let you tick e.g. only Candidate 4 and skip 2/3, which is meaningless
-                # (candidates are just different random seeds; there's no reason to want
-                # #4 specifically without #2/#3) and reads exactly backwards: "Candidate 4"
-                # looks like "give me 4" but actually meant "just slot 4, alone". A single
-                # count is the only thing a seed-hunt run can actually mean. seed_hunt
-                # itself stays put, untouched position, hidden from the panel, purely so
-                # an old workflow that had it on keeps running all 3 extra passes exactly
-                # as before. Orthogonal to two_stage_seed_hunt_latent_only — that decides
-                # what each pass that runs actually does (stop after Stage 1 or not); this
-                # decides how many passes run at all. Neither reads the other.
-                # enable_seed_hunt is the one thing that decides which of the two run
-                # shapes this is — NOT candidate_count. With it off: exactly one pass,
-                # full stop, main images/audio carry the real result (routes to a plain
-                # single-pass consumer downstream, e.g. a normal Save/Preview node) —
-                # candidate_count is completely ignored in this state, whatever it's
-                # left set to. With it on: candidate_count (1-4) picks how many
-                # candidates that scouting run covers, main images/audio are blocked
-                # (this is a scouting run, not a finished pick — see candidate_1..4
-                # instead), and even candidate_count=1 counts as a real Seed Hunt
-                # session, not a fallback to the plain single-pass behavior. Confirmed
-                # directly: candidate_count alone deciding this was a real, reported
-                # problem — nothing in the UI told you a plain number was secretly
-                # rerouting which output socket carries real data, and "the count
-                # controls whether Seed Hunt runs at all" isn't how anyone reads a
-                # count control in the first place.
                 "enable_seed_hunt": ("BOOLEAN", {"default": False, "tooltip":
                     "Off: exactly one normal run, full stop — candidate_count below is ignored. "
                     "On: runs a Seed Hunt scouting session using candidate_count candidates."}),
@@ -1785,16 +1269,6 @@ class MuseMinimaxDirector:
                     "extra pass — filling that many candidate_N outputs. Each extra candidate is one "
                     "more full pass, so 4 takes ~4x as long as 1; set megapixels low here for cheap "
                     "scouting, then refine your favorite at full resolution downstream."}),
-                # Appended here — the true END of "required" — not back where it's
-                # discussed (next to vae_reencode_carry_length). This node restores an
-                # old saved workflow's widgets_values BY POSITION, not by name — a new
-                # required widget inserted mid-list shifts every widget after it, and a
-                # real user hit exactly that (a blank/reset workflow) from an earlier,
-                # wrongly-positioned version of this same toggle. Appending at the very
-                # end (matching enable_seed_hunt/candidate_count just above, and given a
-                # matching Python default in execute() below) is what keeps every
-                # existing saved workflow's widgets_values still landing on the right
-                # widget after this one is added.
                 "vae_reencode_carry_video_only_test": ("BOOLEAN", {"default": False, "tooltip":
                     "Only used when vae_reencode_carry_test is also on. Proven out and confirmed working "
                     "(2026-09-03) — a real option, not a test/diagnostic-only one. Use it when you want the "
@@ -1812,17 +1286,6 @@ class MuseMinimaxDirector:
                 "long_form_project_id": ("STRING", {"default": "", "multiline": False}),
                 "render_chunk_start": ("INT", {"default": 1, "min": 1, "max": 999, "step": 1}),
                 "render_chunk_end": ("INT", {"default": 999, "min": 1, "max": 999, "step": 1}),
-                # Appended here, at the true end of "required" — same positional-restore
-                # reasoning as vae_reencode_carry_video_only_test/enable_seed_hunt above:
-                # a new required widget must go last or every widget after it silently
-                # misaligns on an old saved workflow. Previously hardcoded True inside the
-                # Stage-2 MinimaxH3LatentUpscaler3D call with no way to turn it off — a
-                # real comparison against another H3 workflow found it off there, and
-                # temporal chunking's own internal overlap-blend is a plausible source of
-                # softened detail across each chunk's own internal boundaries (separate
-                # from, and in addition to, the cross-chunk carry mechanism). Default True
-                # keeps every existing saved workflow's behavior identical until someone
-                # deliberately turns this off to test the difference.
                 "two_stage_enable_temporal_chunking": ("BOOLEAN", {"default": False, "tooltip":
                     "Only used when two_stage_sampling is on. The Stage-2 latent upscaler "
                     "(MinimaxH3LatentUpscaler3D) internally splits long chunks into overlapping "
@@ -1860,10 +1323,6 @@ class MuseMinimaxDirector:
                 "prompt_override": ("STRING", {"forceInput": True, "tooltip":
                     "Wire in any plain text node (e.g. a Text Multiline node) with an already-formatted H3 "
                     "prompt. Only takes effect when use_prompt_override is on."}),
-                # Reference (Omni) mode only. Up to 3 reference videos and 3 reference audio
-                # clips, uploaded and scrub-trimmed directly in the timeline UI (timeline_data's
-                # refVideos/refAudios) rather than as graph sockets — same convention as the
-                # character/background reference images.
             },
         }
 
@@ -1875,16 +1334,6 @@ class MuseMinimaxDirector:
                      "candidate_1_images", "candidate_1_audio", "candidate_2_images", "candidate_2_audio",
                      "candidate_3_images", "candidate_3_audio", "candidate_4_images", "candidate_4_audio",
                      "candidate_1_latent", "candidate_2_latent", "candidate_3_latent", "candidate_4_latent",
-                     # Appended at the end (not interleaved with the outputs above) so
-                     # loading an older saved workflow doesn't shift any existing
-                     # position-wired output. Whichever reference audio clips actually
-                     # fed this run — Ref Audio 1/2/3, regardless of retention mode
-                     # (Voice Reference/Lip Sync/Partial Voice Match/Weak Reference all
-                     # equally count; retention only changes the compiled prompt's own
-                     # wording, never whether a clip is actually used) — so Refine V1.3
-                     # can reuse the exact same voice lock during its own refine pass,
-                     # the same reasoning ref_images_used already exists for images.
-                     # None for whichever Ref Audio slots weren't filled.
                      "ref_audio_1_used", "ref_audio_2_used", "ref_audio_3_used")
     FUNCTION = "execute"
     CATEGORY = "Muse Collective"
@@ -1901,9 +1350,6 @@ class MuseMinimaxDirector:
                 two_stage_enable_temporal_chunking=False, raw_latent_carry_test=True,
                 model_fl2va=None, prompt_override=None):
         tdata = _parse_timeline(timeline_data)
-        # Resolved before any reference image is loaded — every character/background/
-        # First-Last-Frame image gets fit to this exact resolution via resize_method,
-        # rather than leaving an aspect-ratio mismatch to whatever H3 does internally.
         width, height = _resolve_resolution(aspect_ratio, megapixels, multiple)
         shared_tdata = tdata
         if mode == MODE_HYBRID:
@@ -1921,14 +1367,6 @@ class MuseMinimaxDirector:
             if mode != MODE_HYBRID or (entry and entry.get("shared"))
         ]
         guide_entries = []
-        # First/Last Frame and Hybrid modes both now have their own independent
-        # First Frame / Last Frame storage (firstFrameImage/lastFrameImage) — they
-        # no longer borrow Ref 1/Ref 2 the way First/Last Frame mode used to. The
-        # underlying H3 nodes already keep first_frame/last_frame on a completely
-        # separate conditioning channel from ref_images (minimax_keyframes vs
-        # minimax_refs — confirmed directly from MiniMaxH3ImageToVideo's own
-        # inputs), so there was never an actual need to double them up with the
-        # character reference slots; that was only ever a Director UI shortcut.
         first_frame = None
         last_frame = None
         if mode in (MODE_FIRST_LAST, MODE_HYBRID):
@@ -1936,26 +1374,8 @@ class MuseMinimaxDirector:
             last_frame_entry = tdata.get("lastFrameImage") or {}
             first_frame = _fit_image_to_target(_load_character_image(first_frame_entry) if first_frame_entry else None, width, height, resize_method)
             last_frame = _fit_image_to_target(_load_character_image(last_frame_entry) if last_frame_entry else None, width, height, resize_method)
-        # Extra-slot start: the next free dense position after however many
-        # character images actually made it into char_ref_images — NOT a fixed
-        # index, same reasoning as _build_character_subjects: H3 tags by iteration
-        # order, so this must land wherever the character images actually
-        # stopped, not at a fixed slot number that only happens to be correct
-        # when all MAX_CHARACTER_SLOTS character slots are full. Two independent
-        # things can occupy slots from here on a continuation chunk — the
-        # last-frame anchor and this chunk's own Location — see the main
-        # per-chunk loop below.
         bg_index = len(char_ref_images)
 
-        # Static reference-image set actually used for <Picture N> tagging on this run's
-        # first chunk (character/product photos + Location, same dense fill order
-        # MiniMaxH3ReferenceToVideo assigns Picture numbers by) — exposed as a real output
-        # so MuseMinimaxRefine can reuse the exact same reference photos for identity/prop
-        # lock during its own refine pass, instead of the user re-uploading them via
-        # separate LoadImage nodes. Only meaningful in Reference (Omni) mode — First/Last
-        # Frame mode has no <Picture N> tagging at all. Matches chunk 1's own composition
-        # specifically (chunk 1 never has a last-frame anchor) since Refine only ever
-        # operates on a single H3-call-length candidate, never a later continuation chunk.
         ref_images_used_list = []
         if mode in (MODE_REFERENCE, MODE_HYBRID):
             ref_images_used_list.extend(char_ref_images.values())
@@ -1989,10 +1409,6 @@ class MuseMinimaxDirector:
             _read_project(long_form_project_id)
         else:
             render_start_idx, render_end_idx = 0, num_chunks - 1
-        # 1-4, clamped defensively — a COMBO widget can't submit anything outside its
-        # own option list, but int() on a stray/old value is one line of insurance.
-        # Meaningless (and ignored below) whenever enable_seed_hunt is off — always
-        # exactly 1 real candidate in that state, whatever this widget is left set to.
         candidate_total = max(1, min(4, int(candidate_count))) if enable_seed_hunt else 1
 
         log.info(
@@ -2009,7 +1425,6 @@ class MuseMinimaxDirector:
         SamplerCustomAdvanced = NODE_CLASS_MAPPINGS["SamplerCustomAdvanced"]
         VAEDecode = NODE_CLASS_MAPPINGS["VAEDecode"]
         VAEDecodeAudio = NODE_CLASS_MAPPINGS["VAEDecodeAudio"]
-        # Two-stage sampling only — all four are stock ComfyUI core nodes.
         SplitSigmas = NODE_CLASS_MAPPINGS["SplitSigmas"] if two_stage_sampling else None
         DisableNoise = NODE_CLASS_MAPPINGS["DisableNoise"] if two_stage_sampling else None
         LTXVSeparateAVLatent = NODE_CLASS_MAPPINGS["LTXVSeparateAVLatent"] if two_stage_sampling else None
@@ -2027,19 +1442,8 @@ class MuseMinimaxDirector:
                     "two_stage_sampling is on but no trained latent-upscale model is selected — "
                     "place a checkpoint in ComfyUI/models/latent_upscale_models/."
                 )
-        # Optional — only used for seam_interpolation_frames. Unlike the nodes above,
-        # this comes from a third-party pack (ComfyUI-Frame-Interpolation), so it may
-        # not be installed; looked up with .get() rather than [...] and handled at the
-        # call site with a warning + hard-cut fallback rather than crashing the run.
         RIFE_VFI = NODE_CLASS_MAPPINGS.get("RIFE VFI")
-        # Lip Sync / fully_copy only. The installed Motion Context repository
-        # supplies exact master-song grid masking plus independent visual context.
         MiniMaxH3SongMaskedAVContext = NODE_CLASS_MAPPINGS.get("MiniMaxH3SongMaskedAVContext")
-        # vae_reencode_carry_test only — VAEEncode is stock core, always safe to grab.
-        # VAEEncodeAudio is also stock core but only needed for this test, and
-        # MiniMaxH3GeneratedAVMaskedContext comes from the separately-cloned
-        # ComfyUI-H3-Motion-Context-MultiRef pack, so both fail loudly (not silently
-        # via .get()) if the toggle is on but either turns out to be missing.
         VAEEncode = NODE_CLASS_MAPPINGS["VAEEncode"]
         VAEEncodeAudio = None
         MiniMaxH3GeneratedAVMaskedContext = None
@@ -2054,16 +1458,9 @@ class MuseMinimaxDirector:
                                     "isn't registered — install ComfyUI-H3-Motion-Context-MultiRef into "
                                     "custom_nodes.")
 
-        # Sigma shift only depends on the model + the two shift values — same for every
-        # chunk, so it only needs to run once rather than inside the loop.
         shifted_model = _unpack_node_result(_execute_comfy_node(
             MiniMaxH3SigmaShift, model=model, shift_video=shift_video, shift_audio=shift_audio,
         ))[0]
-        # Computed once whenever model_fl2va is connected, not just for Hybrid
-        # Continuation — First/Last Frame mode needs the exact same shifted fl2va
-        # checkpoint for its own MiniMaxH3ImageToVideo calls, since that node
-        # expects fl2va weights specifically, not the Reference/ref2va checkpoint
-        # sitting in the main model input.
         shifted_model_fl2va = None
         if model_fl2va is not None:
             shifted_model_fl2va = _unpack_node_result(_execute_comfy_node(
@@ -2080,11 +1477,7 @@ class MuseMinimaxDirector:
                         "checkpoint into model_fl2va for correct output.")
         sampler = _unpack_node_result(_execute_comfy_node(KSamplerSelect, sampler_name=sampler_name))[0]
 
-        # User-provided reference videos/audio — uploaded and scrub-trimmed in the timeline
-        # UI, decoded here from disk. Unchanging across chunks; both share slots with the
-        # chunking carry-over below (reserved slot 0 on continuation chunks), so both are
-        # merged per-chunk inside the loop rather than built once here.
-        user_ref_videos = []  # list of (frames_tensor, paired_audio_dict_or_None, entry_dict)
+        user_ref_videos = []
         for ui_idx, entry in enumerate((tdata.get("refVideos") or [])[:3]):
             if not entry or not entry.get("file"):
                 continue
@@ -2093,16 +1486,9 @@ class MuseMinimaxDirector:
             tensor = _load_ref_video_tensor(entry)
             if tensor is None:
                 continue
-            # Opt-in per slot: reuses _load_ref_audio_clip directly on the video file's own
-            # embedded audio track (PyAV doesn't care whether the container is "video" or
-            # "audio", it just reads whichever stream exists) — no separate decode path needed.
             paired_audio = _load_ref_audio_clip(entry) if entry.get("includeAudio") else None
             user_ref_videos.append((tensor, paired_audio, entry, ui_idx))
 
-        # list of (AUDIO dict, entry_dict, original_ui_index) — the original index
-        # (not the filtered position here) is what Ref Audio N <-> Ref N positional
-        # voice-pairing checks against, e.g. Ref Audio 3 only pairs with Ref 3 even
-        # if Ref Audio 1/2 were left empty and this ends up first in the list.
         user_ref_audios = []
         for ui_idx, entry in enumerate((tdata.get("refAudios") or [])[:3]):
             if not entry or not entry.get("file"):
@@ -2113,36 +1499,13 @@ class MuseMinimaxDirector:
             if clip_audio is not None:
                 user_ref_audios.append((clip_audio, entry, ui_idx))
 
-        # Exposed as real outputs (ref_audio_1_used/2_used/3_used) so Refine V1.3 can
-        # wire in the exact same voice lock — same reasoning as ref_images_used,
-        # keyed by ui_idx (the original Ref Audio slot number) rather than filtered
-        # position, matching the Ref Audio N <-> Ref N pairing convention.
         ref_audio_by_idx = {ui_idx: clip_audio for clip_audio, _entry, ui_idx in user_ref_audios}
         ref_audio_1_used = ref_audio_by_idx.get(0)
         ref_audio_2_used = ref_audio_by_idx.get(1)
         ref_audio_3_used = ref_audio_by_idx.get(2)
 
-        # Latent-Only Scouting used to only ever keep the LAST chunk's Stage-1 latent
-        # (candidate_N_latent silently dropped every earlier chunk) — fine for a
-        # single-chunk timeline, but on a multi-chunk one it meant Refine could only
-        # ever hi-res-fix the final chunk, never the full stitched video (confirmed
-        # directly: a real 2-chunk refine only produced the last ~15s). Fixed by
-        # saving every chunk's own Stage-1 latent to a small scratch folder on disk
-        # as it's generated, one candidate index at a time — Refine then loads them
-        # back, refines each chunk in order (re-anchoring continuity between them the
-        # same way this node does between its own chunks), and stitches the results
-        # itself. Scoped to a fresh OS temp dir per node execution so it never
-        # collides with another run; Refine deletes it once it's done with it. Only
-        # created when Latent-Only Scouting is actually on — every other path is
-        # unaffected and never touches disk for this.
         run_scout_dir = tempfile.mkdtemp(prefix="muse_v1_4_scout_") if two_stage_seed_hunt_latent_only else None
 
-        # The entire per-chunk build + sample + decode pipeline below only ever
-        # depends on `seed` in one place (RandomNoise's noise_seed) — everything
-        # else (prompts, reference assembly, conditioning) is identical regardless
-        # of seed. Wrapped as a nested function so Seed Hunt can call it multiple
-        # times with different seeds, and the single-pass (non-hunt) path is just
-        # calling it once — same code, no duplicated logic between the two.
         def _run_pass(pass_seed, candidate_idx=0):
             all_images = []
             all_waveform = None
@@ -2177,52 +1540,17 @@ class MuseMinimaxDirector:
                 prev_lip_sync_grid_overrun = int(checkpoint.get("grid_overrun") or 0)
                 log.info("[MuseMinimaxDirector] Resuming long-form project %s at chunk %d from disk checkpoint.", long_form_project_id, render_start_idx + 1)
             last_chunk_stage1_latent = None
-            # Tracked alongside last_chunk_stage1_latent for the exact same reason —
-            # Refine V1.3 needs the raw (unencoded) keyframe pixel images and the
-            # frame count actually used, to rebuild minimax_keyframes conditioning at
-            # its OWN refine resolution the same way this node's own Stage 2 already
-            # does (see _rebuild_keyframe_conditioning_for_stage2) — reusing chunk_first/
-            # chunk_last unchanged would hit the exact same shape-mismatch bug that was
-            # just fixed here. None/None for Reference (Omni) mode, where they're unused.
             last_chunk_first = None
             last_chunk_last = None
             last_chunk_frame_count = None
-            # Which checkpoint (fl2va vs ref2va) actually generated the last chunk —
-            # Refine V1.3 uses this to auto-pick the correct model instead of relying
-            # on the user to remember and manually rewire it per mode. Captured
-            # per-chunk (not computed once from `mode` alone) because Reference mode's
-            # hybrid_continuation can switch a single run's own continuation chunks
-            # onto the fl2va checkpoint mid-run — the last chunk's own real choice is
-            # what matters, not a run-wide assumption.
             last_chunk_shifted_model = None
 
             for chunk_idx in range(render_start_idx, render_end_idx + 1):
                 chunk_segments = buckets[chunk_idx]
                 chunk_len_seconds = chunk_lengths[chunk_idx]
                 visible_chunk_length = align_frame_count(max(5, round(chunk_len_seconds * 24)))
-                # A continuation chunk's own first _KEYFRAME_INJECTION_FRAMES frames
-                # are real, newly-generated output — not copied from the previous
-                # chunk — that get discarded below because H3's own keyframe-
-                # injection artifact leaves them visibly transient (see that
-                # constant's own comment). Without extending the budget here, that
-                # discard silently eats into the authored CUT-timeline's own frame
-                # count: whatever the compiled prompt was going to show at the start
-                # of this chunk partially plays out during those doomed-to-be-cut
-                # frames and gets thrown away with them, not "not enough was
-                # generated" but "real authored content got generated then
-                # discarded." Extending first (then trimming the same amount off
-                # the decoded output, already handled below) keeps the full
-                # authored budget intact for content that actually survives.
-                # Snapped through align_frame_count rather than added raw, since
-                # two individually-valid H3 frame counts don't necessarily sum to
-                # another valid one on its 17k+5 grid.
                 continuation_extension = 0
                 if chunk_idx > 0 and prev_chunk_images is not None:
-                    # vae_reencode_carry_test uses its own requested carry length here
-                    # instead of _KEYFRAME_INJECTION_FRAMES — the real amount actually
-                    # protected (chunk_carry_trim_frames, set below once the masked-
-                    # context node runs) is what the post-decode trim uses; this is
-                    # only a pre-generation budget estimate, snapped the same way.
                     carry_estimate = int(vae_reencode_carry_length) if vae_reencode_carry_test else _KEYFRAME_INJECTION_FRAMES
                     continuation_extension = (
                         align_frame_count(visible_chunk_length + carry_estimate)
@@ -2232,13 +1560,6 @@ class MuseMinimaxDirector:
                 is_last_chunk = chunk_idx == num_chunks - 1
                 chunk_start_sec = chunk_bounds[chunk_idx][0]
 
-                # Per-chunk now — style_line/overall_soundscape/non_diegetic_music used
-                # to be single fields shared across the whole timeline, which couldn't
-                # follow the story past chunk 1 (confirmed directly: a real 60s test kept
-                # describing "corridor" for chunks whose story had already moved to a
-                # different room). Same dict already used for Prompt Gen's own per-chunk
-                # state below, just looked up earlier here so the plain-compile path can
-                # use it too.
                 saved_chunks_for_pg = tdata.get("chunks") or []
                 this_chunk_data = saved_chunks_for_pg[chunk_idx] if chunk_idx < len(saved_chunks_for_pg) else {}
                 chunk_generation_mode = mode
@@ -2247,31 +1568,11 @@ class MuseMinimaxDirector:
                     chunk_generation_mode = {
                         "Reference": MODE_REFERENCE,
                         "First/Last Frame": MODE_FIRST_LAST,
-                        # Legacy saves briefly exposed Hybrid as a chunk-level
-                        # choice. Hybrid is the overall workflow mode; migrate
-                        # those chunks to its guided First/Last path.
                         "Hybrid": MODE_FIRST_LAST,
                     }.get(selected_chunk_mode, MODE_REFERENCE)
 
-                # Stable slot overlay: an active shared asset reserves its exact
-                # Ref/Audio/Video number. The same local slot is ignored; otherwise
-                # that local card occupies the unchanged number. No dense renumbering.
                 chunk_tdata = tdata
                 chunk_user_ref_videos = list(user_ref_videos)
-                # 2026-09-04: "Continue across chunks" — lets one long reference video
-                # (e.g. a 45s dance) drive motion across a whole multi-chunk render,
-                # instead of every chunk reusing the exact same fixed Set In/Out window
-                # (the previous behavior, still what happens when this is off). The
-                # slot's own Set In/Out is treated as the FULL performance's window;
-                # each chunk carves its own slice out of it using chunk_start_sec/
-                # chunk_len_seconds — the same per-chunk timing the CUT/dialogue
-                # segmenting already uses elsewhere, so chunk boundaries here always
-                # agree with chunk boundaries everywhere else in the compiled prompt.
-                # Re-decodes per chunk (through the same _load_ref_video_tensor fixed
-                # tonight — correct real-time-to-24fps resampling, no separate logic
-                # needed here) rather than slicing the one globally-loaded tensor,
-                # since re-seeking the source file is simpler and more correct than
-                # trying to re-derive frame boundaries from an already-resampled batch.
                 if any(entry.get("continueAcrossChunks") for _t, _p, entry, _idx in user_ref_videos):
                     rebuilt_ref_videos = []
                     for tensor, paired_audio, entry, ui_idx in user_ref_videos:
@@ -2285,10 +1586,6 @@ class MuseMinimaxDirector:
                         if base_end is not None:
                             slice_end = min(slice_end, float(base_end))
                         if slice_start >= slice_end:
-                            # This chunk falls entirely past the source's own window —
-                            # e.g. the render's total duration is longer than the
-                            # performance actually is. Falls back to the slot's last
-                            # available slice rather than silently sending H3 nothing.
                             log.warning("[MuseMinimaxDirector] chunk %d starts at %.2fs, past the end of this "
                                         "video's own Set In/Out window (%.2fs-%s) — reusing its final slice "
                                         "instead of an empty one.", chunk_idx + 1, chunk_start_sec, base_start, base_end)
@@ -2348,12 +1645,6 @@ class MuseMinimaxDirector:
                         if clip_audio is not None:
                             chunk_user_ref_audios.append((clip_audio, entry, slot_idx))
 
-                # Lip Sync is timeline audio, not a generic short voice sample. Feed
-                # each H3 call only the matching section of the selected full mix:
-                # chunk 1 gets 0-15s, chunk 2 gets 15-30s, etc. Reusing the complete
-                # 45s file in every call gave each chunk conflicting timing context.
-                # Keep the full selected master separately for the exact H3 song-grid
-                # node; only ordinary ref_audios receives the visible per-chunk slice.
                 full_lip_sync_candidates = [
                     (clip_audio, meta, ui_idx)
                     for clip_audio, meta, ui_idx in chunk_user_ref_audios
@@ -2380,9 +1671,6 @@ class MuseMinimaxDirector:
                             clip_audio = per_chunk_audio
                     sliced_chunk_audios.append((clip_audio, meta, ui_idx))
                 chunk_user_ref_audios = sliced_chunk_audios
-                # A target video has only one complete final audio track. If a
-                # malformed state contains several fully_copy slots, use the
-                # first stable UI slot as the exact latent-driving track.
                 lip_sync_candidates = [
                     (clip_audio, meta, ui_idx)
                     for clip_audio, meta, ui_idx in chunk_user_ref_audios
@@ -2417,13 +1705,6 @@ class MuseMinimaxDirector:
                         width, height, resize_method)
 
                 style_line = (this_chunk_data.get("style_line") or "").strip()
-                # 2026-09-04: "Analyze First Frame" scene-anchor text — captured from
-                # the actual frame at this video's own Set In point, describing the
-                # existing scene's layout/objects/colors — gets prepended here, ahead
-                # of every CUT, matching MiniMax's own guidance to establish scene
-                # anchors before describing new action. Lives on user_ref_videos (set
-                # once, not per-chunk) same as continueAcrossChunks/overlayOriginalAudio
-                # above, so it's already in scope this early in the per-chunk loop.
                 scene_anchors = [
                     (entry.get("sceneAnchor") or "").strip()
                     for _t, _p, entry, _idx in user_ref_videos
@@ -2436,16 +1717,8 @@ class MuseMinimaxDirector:
                 chunk_ref_audios = None
                 chunk_ref_images = {}
                 chunk_carry_trim_frames = None
-                # Only actually hybrid-switches once there's a predecessor chunk to lock
-                # onto — the first chunk always runs normal Reference (Omni), hybrid or not.
                 use_hybrid_chunk = use_hybrid and prev_chunk_images is not None
 
-                # Keyframe images for this chunk (base-mode dispatch only — mode !=
-                # MODE_REFERENCE or use_hybrid_chunk), in the exact order
-                # MiniMaxH3ImageToVideo itself appends them to its own images list
-                # (first_frame, then last_frame) — <Picture N> numbering in the
-                # base-mode prompt below must follow this same order to line up with
-                # what the node actually tokenizes.
                 base_continuity_extra = ""
                 base_soundscape_note = ""
                 if use_hybrid_chunk:
@@ -2454,18 +1727,8 @@ class MuseMinimaxDirector:
                         " Continue the ongoing action naturally from this pose and framing — "
                         "no restart, no new take."
                     )
-                    # Hybrid chunks have no reference audio at all (MiniMaxH3ImageToVideo takes none),
-                    # so without any audio grounding H3 tends to hallucinate unprompted vocalization/
-                    # speech (confirmed via spectrogram on a real test render). Only suppress that when
-                    # this chunk's own CUT text doesn't actually call for dialogue — quoted text is the
-                    # existing convention for spoken lines, so a quote mark means the user wants speech
-                    # here and this note must not fight that.
                     has_dialogue = any('"' in (seg.get("prompt") or "") for seg in chunk_segments)
                     if not has_dialogue:
-                        # No hardcoded example sounds here (an earlier version listed "footsteps" as an
-                        # example and H3 took that literally even in a standing-still shot with no
-                        # walking at all) — defer entirely to whatever the shot description below
-                        # actually says, rather than suggesting specific sounds that may not apply.
                         base_soundscape_note = (
                             "No reference audio grounds this chunk — keep the soundscape ambient and "
                             "grounded only in whatever is actually happening in the shot description, "
@@ -2486,9 +1749,6 @@ class MuseMinimaxDirector:
                 else:
                     chunk_first = chunk_last = None
 
-                # V1.4 Hybrid storyboard guides use visible time within a chunk. Continuation
-                # chunks contain a protected prefix which is trimmed after decode, so shift the
-                # native frame index by that exact prefix rather than making users account for it.
                 chunk_guides = []
                 if mode == MODE_HYBRID:
                     carry_prefix = 0
@@ -2529,17 +1789,9 @@ class MuseMinimaxDirector:
                     chunk_guides.sort(key=lambda item: item["frame_idx"])
                 chunk_guide_prompt_lines = []
                 if chunk_generation_mode in (MODE_REFERENCE, MODE_HYBRID) and not use_hybrid_chunk:
-                    # Non-hybrid Reference (Omni) chunks are the only case that gets
-                    # MiniMax's own six-section reference-mode prompt format — hybrid
-                    # chunks and First/Last Frame mode route through MiniMaxH3ImageToVideo,
-                    # which has no reference-tag system for the format to apply to.
                     chunk_subject_lines = list(subject_lines)
                     chunk_subject_tags = [f"<Subject {i + 1}>" for i in range(subject_count)]
 
-                    # Which shot each <Subject N> tag actually appears in, for this chunk —
-                    # used to write an accurate presence clause below instead of always
-                    # claiming "(present throughout)" even for a character only introduced
-                    # partway through (e.g. entering the scene in Shot 2).
                     subject_shot_appearances = _find_subject_shot_appearances(chunk_segments)
                     total_shots = sum(1 for s in chunk_segments if (s.get("prompt") or "").strip())
                     chunk_retention_lines = [
@@ -2547,22 +1799,10 @@ class MuseMinimaxDirector:
                         f"{retention} - matches `<Picture {picture_n}>`."
                         for subject_n, picture_n, retention in subject_retention_meta
                     ]
-                    # Audio entries are tracked in their own lists and appended after every
-                    # visual Subject/Picture/Video line at assembly time — per MiniMax's own
-                    # worked example, subject_definitions and retention_analysis always list
-                    # every <Subject N> first, then <Audio N> last, regardless of what order
-                    # they happened to get built in below.
                     chunk_audio_subject_lines = []
                     chunk_audio_retention_lines = []
                     task_flags = set()
 
-                    # Speaker IDs are assigned in one pre-pass over every CUT in this chunk,
-                    # before subject_definitions gets built — a paired ref_audio's own
-                    # definition line needs to already know its character's (Sx) number
-                    # (per the guide's own pattern: "<Audio 1> is the voice-timbre reference
-                    # for <Subject 3> (S1)"), and that requires knowing every speaking
-                    # character's assignment up front rather than discovering it only once
-                    # detailed_description is built afterwards.
                     speaker_assign = {}
                     for seg in chunk_segments:
                         if not (seg.get("prompt") or "").strip():
@@ -2573,29 +1813,11 @@ class MuseMinimaxDirector:
                                 if subj_n not in speaker_assign:
                                     speaker_assign[subj_n] = len(speaker_assign) + 1
 
-                    # Carry-over continuity always claims slot 0 of both ref_videos and
-                    # ref_audios once a chunk has a predecessor — H3 allows 3 of each, so
-                    # user-provided references fill whatever slots are left after that.
                     chunk_ref_videos = {}
                     chunk_ref_video_audios = {}
                     video_slot = 0
                     video_continuity_tag = None
-                    # <Audio j> numbering: a reference video's own paired soundtrack gets tagged
-                    # before any standalone ref_audios (interleaved right before its <Video k> tag)
-                    # — confirmed from the real node's own ref_items build order — so this counter
-                    # has to run across both loops below, video-paired audio first.
                     audio_tag_counter = 0
-                    # TEST: <Video 1> whole-clip continuation reference disabled here on purpose,
-                    # isolated from the <Picture N> last-frame-anchor mechanism below (untouched).
-                    # Per MiniMax's own base-mode guide (VIDEO_PROMPT_WRITING_GUIDE_base_en.md,
-                    # section 3.1), a single first-frame anchor + "develop new action forward" is
-                    # the documented I2VA pattern — the picture anchor below already matches that.
-                    # The platform docs' own worked example for a <Video N> reference, by contrast,
-                    # is "following the motion in reference video 1" — matching/reproducing motion,
-                    # which lines up with the repeated-action behavior confirmed in live testing.
-                    # Testing whether the picture anchor alone, without a competing motion-reference
-                    # signal, lets the model develop genuinely new action instead. Re-enable by
-                    # restoring this block if the test doesn't hold up (see git history/backups).
                     if False and prev_chunk_images is not None:
                         chunk_ref_videos[f"ref_video_{video_slot}"] = prev_chunk_images[-_CHUNK_CONTINUITY_REF_FRAMES:]
                         video_continuity_tag = f"<Video {video_slot + 1}>"
@@ -2628,25 +1850,6 @@ class MuseMinimaxDirector:
                             chunk_subject_lines.append(f"<Subject {subj_n}> is {v_desc} (from `<Video {tag_n}>`).")
                             chunk_retention_lines.append(f"<Subject {subj_n}> (from `<Video {tag_n}>`): {v_retention} - {v_desc}.")
                         else:
-                            # CORRECTED 2026-09-04: the single fixed sentence that used to sit
-                            # here ("guides motion, camera movement, and performance timing; no
-                            # visible scene, environment, or on-screen content from this video is
-                            # reused") was applied UNCONDITIONALLY regardless of which retention
-                            # level was actually selected — it only branched on whether a
-                            # description was typed, never on v_retention itself. That's wrong
-                            # for three of the four VIDEO_RETENTION_OPTIONS values: "no visible
-                            # content reused" is only true for weak_reference. For
-                            # partially_preserved ("duplicate video, replace character
-                            # (recommended for editing)" in the UI), the whole point is that the
-                            # video's own scene/environment/action IS reused — only the subject
-                            # is swapped — so telling H3 "no visible content is reused" directly
-                            # contradicted the CUT-level "replace the dancer, keep everything
-                            # else" instruction, and was the confirmed real cause of a render
-                            # ignoring its reference video's motion entirely (2026-09-04). Now
-                            # branches per retention level, matching MiniMax's own confirmed
-                            # working examples (character/clothing/shoe/background replacement —
-                            # all phrased as "completely remove/replace X while preserving Y from
-                            # the video", never as "no visible content reused").
                             if v_retention == "partially_preserved":
                                 chunk_retention_lines.append(
                                     f"`<Video {tag_n}>` (editing source): {v_retention} - the original subject "
@@ -2667,7 +1870,7 @@ class MuseMinimaxDirector:
                                     "target subject, while all other visible content, motion, camera movement, "
                                     f"and timing are preserved from `<Video {tag_n}>`."
                                 )
-                            else:  # weak_reference
+                            else:
                                 chunk_retention_lines.append(
                                     f"`<Video {tag_n}>` (motion/camera reference): {v_retention} - guides motion, "
                                     "camera movement, and performance timing; no visible scene, environment, or "
@@ -2677,22 +1880,6 @@ class MuseMinimaxDirector:
                             chunk_ref_video_audios[f"ref_video_audio_{video_slot}"] = paired_audio
                             audio_tag_counter += 1
                             chunk_audio_subject_lines.append(f"<Audio {audio_tag_counter}> is the audio of `<Video {tag_n}>`.")
-                            # ADDED 2026-09-04: this used to hardcode "reference - guides voice
-                            # timbre/delivery" unconditionally, with no UI control at all — wrong
-                            # on two counts for a reference video's own embedded soundtrack (as
-                            # opposed to a Ref Audio slot, which genuinely is a voice-cloning
-                            # reference): (1) it's usually music/beat/ambience, not a voice, so
-                            # "voice timbre" doesn't apply; (2) there was no way to select
-                            # fully_copy to test whether reusing the real track (e.g. a dance's
-                            # actual beat) gives H3 a real timing anchor instead of inventing its
-                            # own — a real, confirmed-plausible cause of a beat-choreographed
-                            # dance drifting out of sync. New per-video "Audio State" dropdown
-                            # (js, gated on entry.includeAudio, VIDEO_AUDIO_RETENTION_OPTIONS)
-                            # feeds meta["audioRetention"] here; deliberately a SEPARATE field
-                            # from the video's own visual retention (v_retention above) — the two
-                            # are independent questions. Default ("reference" when unset) matches
-                            # the old hardcoded behavior exactly, so any workflow saved before
-                            # this control existed renders identically to before.
                             av_retention = meta.get("audioRetention") or "reference"
                             if av_retention == "fully_copy":
                                 chunk_audio_retention_lines.append(
@@ -2713,7 +1900,7 @@ class MuseMinimaxDirector:
                                     f"category or atmosphere from <Audio {audio_tag_counter}> is retained."
                                 )
                                 task_flags.add("audio reference")
-                            else:  # reference (default — matches old hardcoded behavior's retention level)
+                            else:
                                 chunk_audio_retention_lines.append(
                                     f"<Audio {audio_tag_counter}>: reference - guides tone, rhythm, and delivery "
                                     "without copying the original signal."
@@ -2725,17 +1912,11 @@ class MuseMinimaxDirector:
                     voice_audio_tag_by_subject = {}
                     audio_slot = 0
                     carry_audio_tag = None
-                    # A fully_copy clip is, by MiniMax's definition, this chunk's
-                    # complete final audio track. Never also feed the previous
-                    # generated tail: that creates two simultaneous audio-reuse
-                    # instructions and can make later chunks abandon the song.
                     has_fully_copied_audio = any(
                         (meta.get("retention") or "reference") == "fully_copy"
                         for _clip_audio, meta, _ui_idx in chunk_user_ref_audios
                     )
                     if prev_chunk_audio is not None and not has_fully_copied_audio:
-                        # Tail of the previous chunk's own decoded audio, not the whole thing —
-                        # H3 treats every ref_audio as a short (2-15s) reference clip.
                         tail_sr = prev_chunk_audio["sample_rate"]
                         tail_samples = min(prev_chunk_audio["waveform"].shape[-1], int(4.0 * tail_sr))
                         tail_wave = prev_chunk_audio["waveform"][..., -tail_samples:]
@@ -2758,10 +1939,6 @@ class MuseMinimaxDirector:
                         audio_tag_counter += 1
                         a_desc = (meta.get("description") or "").strip()
                         a_retention = meta.get("retention") or "reference"
-                        # Positional pairing: Ref Audio N is always Ref (character) N's
-                        # voice, by array index — matches the guide's own preferred phrasing
-                        # ("<Audio N> is the voice-timbre reference for <Subject M> (Sx)")
-                        # instead of a generic, unlinked description.
                         paired_subj_n = subject_number_by_char_index.get(ui_idx)
                         if a_retention == "reference" and paired_subj_n is not None:
                             voice_audio_tag_by_subject[paired_subj_n] = audio_tag_counter
@@ -2796,19 +1973,6 @@ class MuseMinimaxDirector:
                                 f"<Audio {audio_tag_counter}>: {a_retention} - {a_desc}"
                             )
                         else:
-                            # CORRECTED 2026-09-04: this used to write the exact same
-                            # "guides dialogue delivery without copying the original
-                            # signal" boilerplate for reference, partially_copy, AND
-                            # weak_reference alike — a direct, confirmed-real
-                            # contradiction for partially_copy specifically, whose own
-                            # official definition is "part of the timeline... IS
-                            # copied," the opposite of "without copying." Same class
-                            # of bug as the video-paired-audio fix earlier tonight,
-                            # just never extended to this standalone Ref Audio path —
-                            # confirmed the actual cause of a real voice-clone accent
-                            # drift on newly-generated dialogue lines using this exact
-                            # setting. Now branches per the official audio-marker
-                            # definitions instead of one sentence for all three.
                             if a_retention == "partially_copy":
                                 chunk_audio_retention_lines.append(
                                     f"<Audio {audio_tag_counter}>: partially_copy - select layers of the "
@@ -2820,7 +1984,7 @@ class MuseMinimaxDirector:
                                     f"<Audio {audio_tag_counter}>: weak_reference - only broad similarity in "
                                     "category or atmosphere is retained."
                                 )
-                            else:  # reference
+                            else:
                                 chunk_audio_retention_lines.append(
                                     f"<Audio {audio_tag_counter}>: reference - the target speaker follows "
                                     f"<Audio {audio_tag_counter}>'s voice timbre and measured delivery "
@@ -2829,30 +1993,9 @@ class MuseMinimaxDirector:
                         task_flags.add("audio reuse" if a_retention in ("fully_copy", "partially_copy") else "audio reference")
                         audio_slot += 1
 
-                    # Reference images: characters are always present. Two more optional
-                    # slots follow them, INDEPENDENTLY — deliberately not mutually
-                    # exclusive the way this used to work. A genuine last-frame
-                    # continuity anchor (continuation chunks only) and this chunk's own
-                    # Location image (may swap to a different photo per chunk — see
-                    # _resolve_location_for_chunk) can both be present on the very same
-                    # chunk; the anchor no longer silently evicts the Location the moment
-                    # a chunk has a predecessor. Anchor is always assigned first when
-                    # present, then Location, so their <Picture N> numbers stay stable
-                    # and predictable regardless of which one(s) are actually present on
-                    # a given chunk. MAX_CHARACTER_SLOTS is capped at 7 specifically so
-                    # both always fit alongside up to 7 characters in the 9-slot pool.
                     chunk_ref_images = dict(char_ref_images)
                     next_slot = bg_index
                     shot1_prefix = ""
-                    # The VAE-reencoded carry path already supplies the previous
-                    # chunk's real tail as protected joint AV latent content. Do
-                    # not also feed its generated last frame back as a new image
-                    # reference: that makes each continuation chunk learn identity
-                    # from the preceding generation instead of solely from the
-                    # user's original reference images, so facial errors can
-                    # compound across a long render. Keep the legacy Picture-N
-                    # anchor when hard carry is disabled because it is then the
-                    # only visual boundary anchor available to this path.
                     use_generated_picture_anchor = (
                         prev_chunk_images is not None and not vae_reencode_carry_test
                     )
@@ -2865,15 +2008,6 @@ class MuseMinimaxDirector:
                             "framing, pose, and camera angle at the end of the previous shot."
                         )
                         task_flags.add("keyframe completion")
-                        # The single-person line below exists because two different fix
-                        # attempts at the actual trigger (auto-inserted speaker-tag wording,
-                        # then dropping "continues" from it) both failed to stop it —
-                        # confirmed directly against three separate real renders, the last
-                        # of which had the corrected wording in place and still rendered
-                        # three copies of the same Subject. Whatever the real mechanism is,
-                        # a blunt, explicit "exactly one person" constraint is the direct
-                        # fix for the actual observed symptom rather than another guess at
-                        # the indirect cause.
                         shot1_prefix = (
                             f"The shot begins from `<Picture {anchor_n}>`, continuing directly from the previous "
                             "shot's exact framing and pose — the camera must not reposition, zoom, pan, or "
@@ -2918,9 +2052,6 @@ class MuseMinimaxDirector:
                                 f"<Subject {loc_subj_n}> {loc_presence}: {loc_retention} - matches `<Picture {loc_picture_n}>`.")
                             next_slot += 1
 
-                    # Reliability recipe from the guide workflow: every timed guide is
-                    # also supplied as a normal reference and named at that same native
-                    # frame in the prompt. H3 has nine image-reference slots total.
                     for guide in chunk_guides:
                         if next_slot >= 9:
                             raise ValueError(
@@ -2964,9 +2095,6 @@ class MuseMinimaxDirector:
                         if not text:
                             continue
                         shot_idx += 1
-                        # speaker_assign was already computed in the pre-pass above — reused
-                        # here, not rebuilt, so a paired audio's own subject_definitions line
-                        # and this CUT's (Sx) tag always agree on the same speaker number.
                         line_speakers = _seg_dialogue_speaker_indices(seg)
                         speaker_idxs = _seg_all_speaker_indices(seg)
                         tagged_any = False
@@ -2979,31 +2107,10 @@ class MuseMinimaxDirector:
                             if subj_tag in text:
                                 text = text.replace(subj_tag, f"{subj_tag} (S{s_n})")
                                 tagged_any = True
-                        # Only auto-attribute an untagged line when this CUT has exactly one
-                        # speaker selected — with two or more, there's no safe way to guess
-                        # which one owns dialogue that doesn't mention either tag, so leave
-                        # it for the user to tag explicitly (e.g. type <Subject 2> themselves)
-                        # rather than risk attributing someone else's line to the wrong voice.
                         if line_speakers is None and not tagged_any and len(speaker_idxs) == 1:
                             subj_n = subject_number_by_char_index.get(speaker_idxs[0])
                             s_n = speaker_assign.get(subj_n) if subj_n is not None else None
                             if s_n:
-                                # "continues" is wrong specifically when this dialogue is
-                                # shot 1's own first content in a continuation chunk — it
-                                # lands immediately after shot1_prefix's own "continuing
-                                # directly from the previous shot" sentence, so the model
-                                # reads two back-to-back continuation/re-establishment cues
-                                # for the same Subject right where framing is being locked to
-                                # the <Picture N> anchor. Confirmed directly against two real
-                                # renders: the one chunk with dialogue in its own CUT 1 (so
-                                # this tag landed right next to shot1_prefix) was the only
-                                # chunk that rendered duplicate copies of the subject: 2
-                                # copies in one render, 3 in a second render of the same
-                                # script. Every other chunk (dialogue in CUT 2+, so this tag
-                                # never touches shot1_prefix) rendered a single subject
-                                # cleanly. Drop "continues" in exactly this collision case —
-                                # keep the <Subject N> (Sx) tag itself (still needed for
-                                # voice-pairing) since that part isn't what's implicated.
                                 if shot_idx == 1 and shot1_prefix:
                                     text = f"<Subject {subj_n}> (S{s_n}): {text}"
                                 else:
@@ -3036,9 +2143,6 @@ class MuseMinimaxDirector:
                         suffix = f"The copied ambience layer from `{carry_audio_tag}` continues throughout."
                         soundscape_text = (soundscape_text + " " + suffix) if soundscape_text else suffix
 
-                    # Audio entries always come after every visual Subject/Picture/Video line —
-                    # see the comment where chunk_audio_subject_lines/chunk_audio_retention_lines
-                    # are initialized above.
                     chunk_prompt = _assemble_six_section_prompt(
                         chunk_subject_lines + chunk_audio_subject_lines, summary_line,
                         chunk_retention_lines + chunk_audio_retention_lines,
@@ -3046,15 +2150,9 @@ class MuseMinimaxDirector:
                     )
 
                 if chunk_generation_mode == MODE_FIRST_LAST or use_hybrid_chunk:
-                    # Per MiniMax's own base-mode (T2VA/I2VA/FL2VA/L2VA) prompt guide —
-                    # no <Subject N> layer here, just the two keyframe images (if any)
-                    # tagged <Picture N> and a 3-section format, not the six-section
-                    # Reference-mode one above.
                     base_shot_lines, base_last_shot = _build_base_mode_shot_lines(
                         chunk_segments, chunk_start_sec, dialogue_language)
                     if chunk_guides:
-                        # Guide-bearing continuation chunks use the combined Hybrid helper;
-                        # guide-free chunks retain V1.2B's existing FL2V continuation path.
                         for guide in chunk_guides:
                             slot = len(chunk_ref_images)
                             if slot >= 9:
@@ -3073,11 +2171,6 @@ class MuseMinimaxDirector:
                         chunk_first is not None, chunk_last is not None, base_last_shot, chunk_len_seconds)
                     if keyframe_line:
                         keyframe_line += base_continuity_extra
-                    # Pull the user's own Overall Soundscape / Non-Diegetic Music fields
-                    # (now shown in the UI for this mode too, not just Reference) and
-                    # append the auto-generated hybrid "no reference audio" note as a
-                    # suffix when relevant — same pattern Reference mode uses for its
-                    # own carry_audio_tag continuity clause.
                     base_soundscape_text = (this_chunk_data.get("overall_soundscape") or "").strip()
                     if base_soundscape_note:
                         base_soundscape_text = (
@@ -3088,33 +2181,15 @@ class MuseMinimaxDirector:
                     chunk_prompt = _assemble_base_mode_prompt(
                         keyframe_line, style_line, base_shot_lines, base_soundscape_text, base_music_text)
 
-                # Integrated Prompt Gen (LLM-generated + explicitly committed in the panel)
-                # takes priority over the socket-based override, which takes priority over
-                # the normal timeline compile. Only ever applies to genuine Reference-mode,
-                # non-hybrid chunks — the LLM is only ever asked to write six-section
-                # full-reference text, so it must never overwrite a base-mode/hybrid chunk's
-                # differently-shaped 3-section prompt (Prompt Gen's own UI section is already
-                # hidden in First/Last Frame mode, but this guards against stale committed
-                # text left over from a mode switch after committing).
-                # Per-chunk now — each chunk has its own independent Prompt Gen toggle
-                # and committed text (see the JS timeline UI's chunk sections), same as
-                # its CUTs. this_chunk_data was already looked up near the top of this
-                # loop iteration (for style_line/soundscape/music).
                 prompt_gen_text = (this_chunk_data.get("prompt_gen_committed_text") or "").strip()
                 if chunk_generation_mode in (MODE_REFERENCE, MODE_HYBRID) and not use_hybrid_chunk and this_chunk_data.get("prompt_gen_enabled") and prompt_gen_text:
                     chunk_prompt = prompt_gen_text
                 elif use_prompt_override and (prompt_override or "").strip():
                     chunk_prompt = _select_chunk_from_prompt_override(prompt_override, chunk_idx, num_chunks)
-                # Socket/Prompt-Gen overrides must not erase the guide recipe's exact
-                # frame statements. Add back only lines the override did not preserve.
                 for guide_line in chunk_guide_prompt_lines:
                     if guide_line not in chunk_prompt:
                         chunk_prompt += "\n" + guide_line
                 if chunk_lip_sync_audio is not None and chunk_idx > 0:
-                    # Lip Sync continuation calls must not reinterpret a repeated
-                    # style sentence such as "begin with..." as permission to reset
-                    # the shot at the chunk boundary. Keep this inside the detailed
-                    # section and strictly inside fully_copy.
                     continuation_instruction = (
                         "CONTINUATION REQUIREMENT: Continue the preceding footage as one "
                         "uninterrupted take. Preserve the exact boundary pose, expression, "
@@ -3136,19 +2211,6 @@ class MuseMinimaxDirector:
                           chunk_idx + 1, num_chunks, pass_seed, chunk_length, prev_chunk_images is not None,
                           prev_chunk_audio is not None, use_hybrid_chunk)
 
-                # Free the main DiT before the text encoder loads for this chunk's own
-                # prompt. Confirmed 2026-09-04 from a live run's own log: the text
-                # encoder (~16 GB) requests to load WHILE the previous chunk's DiT is
-                # still fully resident — even on chunk 1, where nothing should be
-                # competing yet — and only ComfyUI's own reactive eviction (not
-                # anything in this code) sorts it out, after a VRAM spike that on a
-                # tight card spills into slow shared/system memory (2-12x measured).
-                # Unloading here is safe: the text-encode call below only needs
-                # clip/vae, not the model, and ComfyUI reloads the model on its own
-                # the moment it's actually needed again (BasicGuider, below). Safe to
-                # touch the model here too — this no longer rides live inside any
-                # cached candidate output (see _muse_model_checkpoint_name), so there's
-                # nothing fragile left for this to disturb across queues.
                 try:
                     import comfy.model_management as _mm
                     _mm.unload_all_models()
@@ -3207,37 +2269,9 @@ class MuseMinimaxDirector:
                         width=width, height=height, length=chunk_length,
                         first_frame=chunk_first, last_frame=chunk_last,
                     )
-                    # Prefer the real fl2va checkpoint when connected — MiniMaxH3ImageToVideo
-                    # expects fl2va weights specifically. Falls back to the main model input
-                    # (already warned about above) only when model_fl2va isn't wired at all.
                     chunk_shifted_model = shifted_model_fl2va if shifted_model_fl2va is not None else shifted_model
                 positive, latent = _unpack_node_result(out)[:2]
 
-                # vae_reencode_carry_test: replace the just-built empty/noise latent's
-                # own opening prefix with a freshly VAE re-encoded copy of the previous
-                # chunk's true final frames (+ matching audio), hard-frozen (noise-mask
-                # 0) so those steps never denoise — mirrors LTX Director's own carry-
-                # frame mechanism (real VAE encode of decoded pixels, not a reused raw
-                # sampled-latent tensor) instead of the plain first-frame image anchor
-                # used everywhere else in this node. chunk_length was already extended
-                # above to cover this protected prefix; trim_frames (the amount the
-                # node actually protected, after its own H3/audio-clock snapping) is
-                # what the post-decode trim below uses, not the pre-generation estimate.
-                # Runs regardless of two_stage_sampling — tried skipping this for the
-                # two-stage path once (reasoning: the Stage-2 upscale+priming pass forces
-                # noise_mask back to all-ones on the whole latent, so anything frozen here
-                # gets touched again anyway) and it was a real, confirmed regression, not
-                # neutral: Stage 1 (high_sigmas) is exactly the EARLY, high-noise steps
-                # where a diffusion model decides broad composition — framing, camera
-                # distance, pose — and with no anchor present there at all, chunk 2 was
-                # free to invent an entirely different shot (confirmed directly: a real
-                # two-stage render with only the post-upscale injection produced a full
-                # camera-angle/framing change at the cut, worse than the plain first-frame
-                # anchor it replaced). This early injection re-constrains those early
-                # steps; the second injection below (after the upscale) then refreshes the
-                # frozen region with the true high-res re-encode instead of leaving it as
-                # whatever the naive latent-space upscale + unprotected priming pass left
-                # behind. Both run together for two-stage; only this one for single-pass.
                 raw_carry_stage1_source = (
                     prev_chunk_stage1_context_latent if two_stage_sampling else prev_chunk_final_context_latent
                 )
@@ -3267,27 +2301,11 @@ class MuseMinimaxDirector:
                         and chunk_lip_sync_audio is None):
                     carry_n = align_frame_count(min(int(vae_reencode_carry_length), int(prev_chunk_images.shape[0])))
                     tail_pixels = prev_chunk_images[-carry_n:]
-                    # prev_chunk_images is decoded from whatever resolution the previous
-                    # chunk actually finished at — with two_stage_sampling on, that's the
-                    # Stage-2 UPSCALED resolution, not the base width x height every fresh
-                    # chunk's own target latent starts at (confirmed directly: a real run
-                    # crashed here with source latent 44x80 vs target 30x54, the exact
-                    # ratio of that chunk's own logged 1.481x/1.467x upscale). Re-fit back
-                    # to base resolution first so the re-encoded tail's latent geometry
-                    # always matches the fresh target latent it's being injected into,
-                    # regardless of whether two-stage ran. "stretch" (not crop/pad) since
-                    # this is the same frame just resampled, not a genuine aspect mismatch —
-                    # the two-stage upscale's own H3-grid snapping can leave width/height a
-                    # fraction of a percent off from perfectly uniform, which stretch just
-                    # absorbs instead of cropping or bar-padding for.
                     tail_pixels = _fit_image_to_target(tail_pixels, width, height, "stretch")
                     tail_video_latent = _unpack_node_result(_execute_comfy_node(
                         VAEEncode, pixels=tail_pixels, vae=vae,
                     ))[0]
                     if vae_reencode_carry_video_only_test:
-                        # DIAGNOSTIC test path — see _video_only_carry_inject's own
-                        # docstring. Audio genuinely never touched: no VAEEncodeAudio
-                        # call at all here, unlike the real path below.
                         latent, carry_trim_frames = _video_only_carry_inject(
                             latent, tail_video_latent["samples"], carry_n)
                     else:
@@ -3313,11 +2331,6 @@ class MuseMinimaxDirector:
                              " (VIDEO-ONLY TEST)" if vae_reencode_carry_video_only_test else "",
                              carry_n, chunk_carry_trim_frames)
 
-                # Lip Sync-only path: use the installed Motion Context repository's
-                # tested master-song node. It derives absolute sample boundaries,
-                # fills H3's exact 40 Hz target audio grid, masks the complete audio
-                # stream, and independently protects the previous visual prefix.
-                # Every non-fully_copy mode bypasses this block unchanged.
                 chunk_lip_sync_exact_audio = None
                 if chunk_lip_sync_audio is not None:
                     if MiniMaxH3SongMaskedAVContext is None:
@@ -3339,10 +2352,6 @@ class MuseMinimaxDirector:
                     )
                     song_kwargs = {}
                     if requested_context > 0:
-                        # Lip Sync identity refresh: every chunk starts from fresh
-                        # reference conditioning. Carry only the short decoded boundary
-                        # tail, freshly VAE-encoded by the context node; never recycle the
-                        # previous complete generated latent as the new visual foundation.
                         song_kwargs["vae"] = vae
                         song_kwargs["source_frames"] = prev_chunk_images
                     song_out = _unpack_node_result(_execute_comfy_node(
@@ -3365,18 +2374,6 @@ class MuseMinimaxDirector:
                         chunk_idx + 1, raw_clip_start, chunk_carry_trim_frames, visible_overlap,
                     )
 
-                # Same seed for every chunk in a pass (not pass_seed + chunk_idx) — chunks
-                # already differ by prompt text, anchor image, and length, so a per-chunk
-                # seed bump isn't needed for variety and was the direct cause of a visible
-                # grain/exposure jump at chunk seams (confirmed via frame-by-frame inspection:
-                # identical pose/framing across the cut, but a sudden shift in fine wall-panel
-                # noise texture starting exactly on chunk 2's first frame). Reusing one seed
-                # across shots is the standard fix for texture/exposure consistency in a
-                # stitched multi-shot sequence. Seed Hunt is unaffected — it already varies
-                # pass_seed itself per whole pass (see SEED_HUNT_SEED_STRIDE), not per chunk.
-                # Free the text encoder (and VAEs used by the carry/context injection
-                # above) before the DiT needs to reload for sampling — same fix as
-                # above, mirrored for the handoff back the other way.
                 try:
                     import comfy.model_management as _mm
                     _mm.unload_all_models()
@@ -3416,54 +2413,17 @@ class MuseMinimaxDirector:
                         SamplerCustomAdvanced, noise=noise1, guider=guider, sampler=sampler,
                         sigmas=high_sigmas, latent_image=latent,
                     ))[:2]
-                    # raw_latent_carry_test's own Stage-1 context — captured unconditionally
-                    # here (unlike chunk_stage1_latent below, which only exists in Seed Hunt
-                    # latent-only mode) since a normal two-stage run needs this every chunk,
-                    # not just while scouting.
                     chunk_stage1_raw_context_latent = dict(pass1_denoised)
 
                     if two_stage_seed_hunt_latent_only:
-                        # Scouting mode: skip Stage 2 entirely. pass1_denoised is a real,
-                        # continuable joint AV latent — exactly what Muse Minimax Refine
-                        # V1.2's candidate_N_latent input expects — exposed below via
-                        # chunk_stage1_latent. images/audio still get decoded from it so
-                        # there's something to actually look at while choosing, but at
-                        # Stage 1's low resolution, not the expensive upscaled one.
                         sampled = pass1_denoised
-                        # Refine V1.2 only ever gets this one latent — it has no access
-                        # to pass1_raw, unlike the Director's own Stage 2 above, which
-                        # always sources audio_carry from pass1_raw rather than
-                        # pass1_denoised (see that block's own comment for why: raw
-                        # preserves the unlocked chunk's natural in-progress denoising
-                        # trajectory, which the denoised estimate was never meant to
-                        # substitute for). Without this, Refine has to re-derive audio
-                        # from the denoised latent instead — confirmed via a real render
-                        # to produce wrong/missing dialogue. Stashing raw's audio half
-                        # under an extra key on the same dict (rather than a second
-                        # output socket) lets Refine use the correct source without any
-                        # rewiring on the candidate_N_latent connection.
                         audio_carry_raw = _unpack_node_result(_execute_comfy_node(
                             LTXVSeparateAVLatent, av_latent=pass1_raw,
                         ))[1]
                         chunk_stage1_latent = dict(pass1_denoised)
                         chunk_stage1_latent["_muse_two_stage_raw_audio"] = audio_carry_raw
-                        # Carry the chosen candidate's actual Stage-1 sampling facts with its latent.
-                        # Refine can then reproduce the correct remaining schedule/noise without
-                        # asking the user to calculate Seed Hunt offsets or repeat the split.
                         chunk_stage1_latent["_muse_seed_used"] = int(pass_seed)
                         chunk_stage1_latent["_muse_first_pass_steps_used"] = int(split_step)
-                        # [2026-09-06] Confirmed real bug, not a guess: Refine V2 previously
-                        # only restored the split POINT (_muse_first_pass_steps_used) but
-                        # rebuilt the full sigma schedule using ITS OWN "steps" widget, not
-                        # this candidate's real total. If that widget doesn't happen to match
-                        # what this candidate was actually generated with, Refine continues
-                        # the Stage-1 latent against the wrong remaining sigma values —
-                        # confirmed directly to produce audible garbled audio right at the
-                        # Stage-2 continuation seam (e.g. Director steps=10 vs Refine
-                        # steps=8 reproduced it twice; matching them both to 10 fixed it
-                        # immediately). Embedding the real total here lets Refine always
-                        # reconstruct the exact original schedule regardless of its own
-                        # widget's value.
                         chunk_stage1_latent["_muse_steps_used"] = int(steps)
                     else:
                         chunk_stage1_latent = None
@@ -3479,17 +2439,6 @@ class MuseMinimaxDirector:
                         video_samples = video_for_upscale["samples"]
                         cur_h_latent, cur_w_latent = video_samples.shape[-2], video_samples.shape[-1]
 
-                        # Free the main DiT before the upscaler loads its own weights — same
-                        # fix and same reasoning as MuseMinimaxRefineV14's own copy of this
-                        # call: MinimaxH3LatentUpscaler3D never asks ComfyUI to make room for
-                        # itself, it just does a raw model.to(device), so a comfortably-
-                        # resident main model with nothing forcing it out can cause the
-                        # upscaler's own load to OOM even with plenty of total VRAM on the
-                        # card. Safe to unload here — stage2_guider (built below from the
-                        # SAME `guider`/`model` this replaces) only actually touches GPU
-                        # memory once SamplerCustomAdvanced runs later, and ComfyUI reloads
-                        # the model automatically at that point, by which time the upscaler
-                        # has already unloaded itself (force_unload=True below).
                         try:
                             import comfy.model_management as _mm
                             _mm.unload_all_models()
@@ -3524,10 +2473,6 @@ class MuseMinimaxDirector:
                             float(two_stage_target_megapixels), eff_x, eff_y,
                         )
 
-                        # First/Last-Frame and Hybrid mode's keyframe conditioning must be
-                        # rebuilt at this new resolution before either remaining pass uses
-                        # it — see _rebuild_keyframe_conditioning_for_stage2's own
-                        # docstring for the full story.
                         positive_stage2 = positive
                         stage2_guider = guider
                         if chunk_first is not None or chunk_last is not None or chunk_guides:
@@ -3540,12 +2485,6 @@ class MuseMinimaxDirector:
                                 "keyframe conditioning at the upscaled resolution for Stage 2.",
                                 chunk_idx + 1,
                             )
-                        # minimax_refs (reference images) get the same Stage-2 resolution
-                        # treatment — see _rebuild_refs_conditioning_for_stage2's own
-                        # docstring for why this matters and why video refs are exempt.
-                        # Applies to Reference-mode chunks too (they never have a
-                        # chunk_first/chunk_last, but they do have refs), so this call is
-                        # unconditional — it's a safe no-op when there's nothing to rebuild.
                         positive_stage2 = _rebuild_refs_conditioning_for_stage2(
                             positive_stage2, vae, tgt_w, tgt_h, ref_image_size,
                             chunk_ref_images, chunk_ref_videos,
@@ -3563,19 +2502,6 @@ class MuseMinimaxDirector:
                             sigmas=tiny_sigmas, latent_image=upscaled_video,
                         ))[0]
 
-                        # The chunk-end cleanup below runs too late to help the final
-                        # pass's model reload just below this — it happens after that
-                        # reload already needed the VRAM. By this point pass1_raw/
-                        # pass1_denoised (split into video_for_upscale/audio_carry
-                        # already), video_for_upscale/video_samples/upscaled_samples
-                        # (upscaled into upscaled_video already, then consumed by
-                        # video_primed already), and high_sigmas/tiny_sigmas/noise1/
-                        # full_sigmas (all consumed producing what we have) are dead
-                        # weight — freeing them here, right before the reload, is what
-                        # actually gives the allocator room. Confirmed via a real render
-                        # to still hit the same VRAM wall even with the chunk-end
-                        # cleanup and the full LoRA/attention stack in place — this was
-                        # the missing piece, not those.
                         del pass1_raw, pass1_denoised, video_for_upscale, video_samples
                         del upscaled_samples, upscaled_video, high_sigmas, tiny_sigmas
                         del noise1, full_sigmas
@@ -3587,22 +2513,6 @@ class MuseMinimaxDirector:
                             LTXVConcatAVLatent, video_latent=video_primed, audio_latent=audio_carry,
                         ))[0]
 
-                        # vae_reencode_carry_test, two-stage path: SECOND injection, on top
-                        # of the one already applied before Stage 1 above (see that block's
-                        # comment for why both are needed, not just one). That earlier
-                        # freeze kept Stage 1 properly anchored, but the region it protected
-                        # only survived as a naive latent-space upscale of the true tail,
-                        # then went through the upscale-priming pass with noise_mask forced
-                        # back to all-ones (unprotected) — this re-freezes it with the real
-                        # high-res VAE re-encode right before the pass that matters most. No
-                        # resize is needed to get here: prev_chunk_images was decoded from
-                        # the PREVIOUS chunk's own two-stage upscale, which used this same
-                        # width/height/Stage-2 target geometry (fixed for the whole run),
-                        # so its final resolution already matches this chunk's tgt_h/tgt_w
-                        # by construction — the same reasoning the Combo/TwoStage node's own
-                        # Test 17 relies on. Only the future (unprotected) region actually
-                        # denoises against low_sigmas below; the copied prefix rides through
-                        # unchanged.
                         if (raw_latent_carry_test and chunk_idx > 0 and chunk_lip_sync_audio is None
                                 and prev_chunk_final_context_latent is not None):
                             # Ported from the Beta Director's raw_latent_carry_test — same
@@ -3630,8 +2540,6 @@ class MuseMinimaxDirector:
                                 VAEEncode, pixels=tail_pixels, vae=vae,
                             ))[0]
                             if vae_reencode_carry_video_only_test:
-                                # DIAGNOSTIC test path — see _video_only_carry_inject's
-                                # own docstring. Audio genuinely never touched here either.
                                 recombined, carry_trim_frames = _video_only_carry_inject(
                                     recombined, tail_video_latent["samples"], carry_n)
                             else:
@@ -3657,11 +2565,6 @@ class MuseMinimaxDirector:
                                      " (VIDEO-ONLY TEST)" if vae_reencode_carry_video_only_test else "",
                                      carry_n, chunk_carry_trim_frames)
 
-                        # Lip Sync-only Stage 2: target and previous final latent now
-                        # share the same upscaled spatial geometry, so use the
-                        # repository's preferred direct-latent continuation path.
-                        # This avoids the second decode/re-encode that produced a
-                        # full camera/background reset in the measured test.
                         if chunk_lip_sync_audio is not None:
                             requested_context = (
                                 int(vae_reencode_carry_length)
@@ -3676,8 +2579,6 @@ class MuseMinimaxDirector:
                             )
                             song_kwargs = {}
                             if requested_context > 0:
-                                # Same identity-refresh rule at Stage 2: preserve only
-                                # the real decoded seam tail, not the whole prior latent.
                                 song_kwargs["vae"] = vae
                                 song_kwargs["source_frames"] = prev_chunk_images
                             song_out = _unpack_node_result(_execute_comfy_node(
@@ -3720,11 +2621,6 @@ class MuseMinimaxDirector:
                         torch.save(
                             {
                                 "latent": chunk_stage1_latent, "prompt": chunk_prompt,
-                                # first_frame/last_frame/frame_count: None/None/int for
-                                # Reference (Omni) mode, real pixel tensors + int for
-                                # First/Last Frame and Hybrid — Refine V1.3 reads these
-                                # back to rebuild keyframe conditioning at its own
-                                # refine resolution, same reasoning as above.
                                 "first_frame": chunk_first, "last_frame": chunk_last,
                                 "frame_count": chunk_length,
                                 "guide_frames": chunk_guides,
@@ -3735,48 +2631,23 @@ class MuseMinimaxDirector:
 
                 chunk_images = _unpack_node_result(_execute_comfy_node(VAEDecode, samples=sampled, vae=vae))[0]
                 if chunk_lip_sync_exact_audio is not None:
-                    # The lock's exact AUDIO output is the only surviving waveform.
-                    # H3's audio latent is deliberately never decoded in Lip Sync.
                     chunk_audio = chunk_lip_sync_exact_audio
                 else:
                     chunk_audio = _unpack_node_result(_execute_comfy_node(
                         VAEDecodeAudio, samples=sampled, vae=audio_vae,
                     ))[0]
                 if chunk_lip_sync_exact_audio is not None:
-                    # Preserve the final Stage-2 AV latent for the next Lip Sync
-                    # chunk's direct high-resolution continuation, offloaded to CPU
-                    # before the normal per-chunk cleanup frees GPU tensors.
                     prev_lip_sync_final_latent = _copy_av_latent_to_cpu(sampled)
 
-                # Every continuation chunk (chunk_idx > 0) is keyframe-anchored to start
-                # from the immediately preceding chunk's own last frame (see the
-                # <Picture N> first-frame anchor / hybrid first_frame above) — but its
-                # first _KEYFRAME_INJECTION_FRAMES frames are still a transient shaped by
-                # the raw keyframe injection rather than clean continuation (see that
-                # constant's own comment for why). Drop the whole block, not just the one
-                # duplicate first frame.
                 trim_n = 0
                 if chunk_idx > 0 and chunk_images.shape[0] > 1:
-                    # chunk_carry_trim_frames (vae_reencode_carry_test) is the amount
-                    # MiniMaxH3GeneratedAVMaskedContext actually protected, after its own
-                    # H3/audio-clock snapping — authoritative over the pre-generation
-                    # estimate when the test is on; falls back to the plain anchor's
-                    # fixed constant otherwise.
                     trim_amount = chunk_carry_trim_frames if chunk_carry_trim_frames is not None else _KEYFRAME_INJECTION_FRAMES
                     trim_n = min(trim_amount, chunk_images.shape[0] - 1)
                     if chunk_lip_sync_exact_audio is not None:
-                        # The previous raw H3 latent can extend beyond the portion
-                        # delivered on the master-song timeline. Those carried
-                        # overrun frames are NEW future content, not duplicates.
-                        # Remove/blend only the prefix that was actually displayed.
                         trim_n = max(
                             0, trim_n - int(prev_lip_sync_grid_overrun),
                         )
                     if chunk_lip_sync_exact_audio is not None and all_images and trim_n > 0:
-                        # Repository-style overlap assembly, Lip Sync only. The
-                        # current prefix and previous tail represent the same moments.
-                        # Blend those matching reconstructions in place, replacing
-                        # (not adding) the previous tail so total duration is unchanged.
                         overlap_n = min(
                             trim_n,
                             int(all_images[-1].shape[0]),
@@ -3805,34 +2676,6 @@ class MuseMinimaxDirector:
                 else:
                     new_frames = chunk_images
 
-                # Two chunks are still independent generation calls even with that
-                # duplicate dropped — nothing guarantees pixel-level consistency between
-                # them, so the camera position can drift a few pixels right at the seam
-                # even when the continuation reference works correctly (confirmed via
-                # frame-by-frame pixel-diff on a real render: the seam frame pair measured
-                # ~3-4x the normal frame-to-frame delta seen everywhere else in the clip).
-                # A naive alpha-blend crossfade was tried first and rejected (visible
-                # ghosting, confirmed the same way) — a plain blend has no idea the camera
-                # actually moved between the two real frames, it just double-exposes them.
-                # RIFE instead computes real optical flow between the two boundary frames
-                # and generates genuine in-between frames that account for that motion.
-                # IMPORTANT: mid_frames REPLACES new_frames' own first mid_frame_count
-                # frames rather than being inserted in addition to them, so this chunk's
-                # total video length added is always exactly len(new_frames), whether or
-                # not interpolation ran. An earlier version inserted mid_frames as bonus
-                # extra frames on top of new_frames, growing video by mid_frame_count
-                # with nothing removed — while the audio crossfade below (any version of
-                # it) can only ever consume duration from audio, never add it (no audio
-                # equivalent to RIFE exists to synthesize new samples). Those two effects
-                # point in opposite directions, so the real gap between video and audio
-                # duration at each boundary was DOUBLE mid_frame_count, not the "a few
-                # tens of milliseconds, doesn't accumulate" it was assumed to be — and it
-                # compounds at every continuation chunk. That's what surfaced as lip sync
-                # drifting worse deeper into a real multi-chunk render (confirmed
-                # directly against real renders, not assumed). Replacing instead of
-                # inserting keeps video length fixed, so audio only ever needs the exact
-                # same _KEYFRAME_INJECTION_FRAMES trim already applied above — no further
-                # length-changing math needed at all, and the two can never drift.
                 n_interp = (
                     0 if chunk_lip_sync_exact_audio is not None
                     else (int(seam_interpolation_frames) if seam_interpolation_frames else 0)
@@ -3852,10 +2695,6 @@ class MuseMinimaxDirector:
                             fast_mode=True, ensemble=True, scale_factor=1.0,
                             dtype="float32", torch_compile=False, batch_size=1,
                         ))[0]
-                        # RIFE echoes the two input frames back at the ends of its output —
-                        # the A-side one already exists as prev_chunk_images[-1], the B-side
-                        # one is new_frames[n_interp] which stays below; only the true
-                        # in-between frames are new here, and they replace new_frames[:n_interp].
                         mid_frames = rife_out[1:-1]
                         mid_frame_count = mid_frames.shape[0]
                         if mid_frame_count > 0:
@@ -3863,10 +2702,6 @@ class MuseMinimaxDirector:
                                 [mid_frames.to(device=new_frames.device, dtype=new_frames.dtype),
                                  new_frames[mid_frame_count:]], dim=0)
                 if chunk_lip_sync_exact_audio is not None:
-                    # Lip Sync alone uses the source track as master clock. H3's
-                    # 17k+5 frame grid deliberately generates a few disposable
-                    # frames beyond a nominal chunk; crop those video frames rather
-                    # than padding/stretching/changing the exact song to fit them.
                     exact_samples = chunk_lip_sync_exact_audio["waveform"].shape[-1]
                     exact_sr = int(chunk_lip_sync_exact_audio["sample_rate"])
                     target_visible_frames = max(
@@ -3888,12 +2723,6 @@ class MuseMinimaxDirector:
                 all_images.append(new_frames)
                 waveform = chunk_audio["waveform"]
                 if trim_n > 0 and chunk_lip_sync_exact_audio is None:
-                    # Audio must lose the same duration as the _KEYFRAME_INJECTION_FRAMES
-                    # trim applied to chunk_images above — otherwise this chunk's audio
-                    # keeps ~trim_n frames' worth of dialogue/sound with no matching video
-                    # left to show it against (those frames were dropped as a keyframe-
-                    # injection transient), and audio silently runs ahead of video by that
-                    # amount at every chunk boundary, compounding across chunks.
                     audio_trim_samples = round(trim_n / 24.0 * chunk_audio["sample_rate"])
                     audio_trim_samples = min(audio_trim_samples, waveform.shape[-1] - 1)
                     if audio_trim_samples > 0:
@@ -3902,11 +2731,6 @@ class MuseMinimaxDirector:
                     all_waveform = waveform
                     audio_sample_rate = chunk_audio["sample_rate"]
                 elif mid_frame_count > 0 and chunk_lip_sync_exact_audio is None:
-                    # Smooth the seam by ducking (volume-fading) in place — never by
-                    # trimming or inserting samples. Both of those change total sample
-                    # count, which is exactly what broke sync above; ducking doesn't, so
-                    # audio and video duration stay identical at every boundary by
-                    # construction, not by careful accounting that can drift.
                     extra_samples = round(mid_frame_count / 24.0 * audio_sample_rate)
                     extra_samples = min(extra_samples, all_waveform.shape[-1], waveform.shape[-1])
                     if extra_samples > 0:
@@ -3922,8 +2746,6 @@ class MuseMinimaxDirector:
 
                 prev_chunk_images = chunk_images
                 prev_chunk_audio = chunk_audio
-                # raw_latent_carry_test's own state — see its initialization comment
-                # above for why these are tracked separately from prev_chunk_images.
                 if two_stage_sampling and chunk_stage1_raw_context_latent is not None:
                     prev_chunk_stage1_context_latent = chunk_stage1_raw_context_latent
                 if not two_stage_seed_hunt_latent_only:
@@ -3945,14 +2767,6 @@ class MuseMinimaxDirector:
                     )
                     log.info("[MuseMinimaxDirector] Saved chunk %d/%d and replaced the continuation checkpoint.", chunk_idx + 1, num_chunks)
 
-                # Ported from the Combo/TwoStage node's own per-chunk cleanup — this
-                # node never had it, and without it every two-stage intermediate
-                # (upscaled video, primed pass, recombined AV latent, all the sigma
-                # splits) just accumulates for the rest of the run instead of being
-                # released once its chunk is done with it. Confirmed via a real render
-                # to sit at 99% VRAM with Stage 2 thrashing (aimdo "resident page above
-                # watermark" warnings, ~3x slower per-step) — this is the same fix that
-                # keeps the Combo node's equivalent run stable.
                 del out, positive, guider, sampled, latent
                 if not two_stage_sampling:
                     del noise, full_sigmas
@@ -3960,12 +2774,6 @@ class MuseMinimaxDirector:
                     del noise1, full_sigmas, high_sigmas, low_sigmas
                     del pass1_raw, pass1_denoised, audio_carry_raw
                 else:
-                    # noise1/full_sigmas/high_sigmas/tiny_sigmas/pass1_raw/
-                    # pass1_denoised/video_for_upscale/video_samples/upscaled_samples/
-                    # upscaled_video were already freed mid-sampling, right before the
-                    # final pass's model reload (see the comment there for why that
-                    # timing matters) — only what survived to the final pass is left
-                    # to release here.
                     del noise2, low_sigmas, audio_carry, video_primed, recombined
                 gc.collect()
                 if torch.cuda.is_available():
@@ -3974,18 +2782,6 @@ class MuseMinimaxDirector:
             final_images = torch.cat(all_images, dim=0) if len(all_images) > 1 else all_images[0]
             final_audio = {"waveform": all_waveform, "sample_rate": audio_sample_rate}
 
-            # 2026-09-04: "Embed this clip's real audio over the final output" — a
-            # literal post-generation overlay, distinct from Audio State's
-            # fully_copy (which still asks H3 to GENERATE matching audio, only as
-            # faithful as the model's own compliance). Runs once here, after every
-            # chunk is generated and stitched, replacing final_audio outright
-            # rather than touching anything upstream — simplest correct place for
-            # it, and works identically whether this pass was one chunk or several.
-            # user_ref_videos is the enclosing execute()'s own list, read here via
-            # closure like everywhere else in _run_pass. First flagged entry wins
-            # if more than one video somehow has this on — there's only one final
-            # audio track to fill, so a second flagged entry would just be ignored
-            # here rather than silently overwriting the first.
             overlay_entry = next((e for _t, _p, e, _idx in user_ref_videos if e.get("overlayOriginalAudio")), None)
             if overlay_entry is not None:
                 total_seconds = final_images.shape[0] / 24.0
@@ -4003,29 +2799,11 @@ class MuseMinimaxDirector:
                     log.warning("[MuseMinimaxDirector] 'Embed this clip's real audio' was on but the source "
                                 "audio couldn't be loaded — keeping H3's own generated audio instead.")
 
-            # Piggyback the raw keyframe pixel images + frame count onto the LATENT
-            # dict itself (same established pattern as the scout-bundle marker right
-            # below — a plain dict, extra keys are inert to anything that doesn't know
-            # about them) rather than adding new output sockets — Refine V1.3 already
-            # receives this dict via candidate_N_latent, so no new wiring is needed for
-            # it to also pick these up. None/None for Reference (Omni) mode.
             if last_chunk_stage1_latent is not None:
                 last_chunk_stage1_latent = dict(last_chunk_stage1_latent)
                 last_chunk_stage1_latent["_muse_keyframe_first_frame"] = last_chunk_first
                 last_chunk_stage1_latent["_muse_keyframe_last_frame"] = last_chunk_last
                 last_chunk_stage1_latent["_muse_keyframe_frame_count"] = last_chunk_frame_count
-                # Confirmed 2026-09-04: embedding the live MODEL object here (as this
-                # comment used to say) makes this candidate's cached output exactly the
-                # kind of thing ComfyUI's own cache is built to discard first — any
-                # cached result holding a live model gets evicted ahead of everything
-                # else the moment a new queue starts, which forced a full re-scout the
-                # instant a candidate was picked, even with nothing else wrong. Store
-                # just the checkpoint's filename instead — plain text, not a live
-                # object — and let Refine reload the actual model from it itself, the
-                # same way it already reads everything else for a candidate off disk.
-                # Falls back to embedding the live model (the old behaviour) only if
-                # the checkpoint name genuinely can't be determined, so a candidate
-                # still has SOMETHING to resolve a model from either way.
                 _model_checkpoint_name = None
                 try:
                     _model_checkpoint_name = getattr(last_chunk_shifted_model.model, "h3_checkpoint_name", None)
@@ -4036,14 +2814,6 @@ class MuseMinimaxDirector:
                 else:
                     last_chunk_stage1_latent["_muse_model_used"] = last_chunk_shifted_model
 
-            # Latent-Only Scouting, multi-chunk timeline: last_chunk_stage1_latent is
-            # only ever this pass's LAST chunk on its own — real, but incomplete, since
-            # Refine needs every chunk to hi-res-fix the whole thing, not just the
-            # tail. Every chunk was already saved to run_scout_dir above as it was
-            # generated; attach a small marker pointing Refine at that folder (which
-            # chunks, how many, what carry length to re-anchor with) rather than
-            # changing what rides in "samples" itself — a plain single-chunk consumer
-            # that's never heard of this marker still gets exactly what it got before.
             if run_scout_dir is not None and last_chunk_stage1_latent is not None:
                 bundle_latent = dict(last_chunk_stage1_latent)
                 bundle_latent["_muse_scout_bundle"] = {
@@ -4056,11 +2826,6 @@ class MuseMinimaxDirector:
             return final_images, final_audio, "\n\n".join(compiled_prompts), last_chunk_stage1_latent
 
         images, audio, compiled_prompt_text, stage1_latent = _run_pass(seed, candidate_idx=0)
-        # candidate_1 always mirrors the main single-pass result, at zero extra cost —
-        # so "just refine my one result" keeps working with Seed Hunt left off, exactly
-        # like it already does today. candidates 2-4 are the extra scouting passes,
-        # only computed (3 more full runs, same settings, different seed) when Seed
-        # Hunt is actually on.
         candidate_images = [images, None, None, None]
         candidate_audio = [audio, None, None, None]
         candidate_latents = [stage1_latent, None, None, None]
@@ -4091,48 +2856,6 @@ class MuseMinimaxDirector:
             for i in range(1, 4):
                 if not run_candidate[i]:
                     continue
-                # [2026-09-04] Added: sweep leftover VRAM before each extra Seed
-                # Hunt candidate. Root-caused today: H3AutoReserve's own leftover
-                # sweep only ever runs on a model's FIRST load in the session
-                # (inside _install_auto_reserve, called once by the Unified
-                # Loader) - this loop reuses that SAME already-loaded model for
-                # every extra candidate, so _install_auto_reserve never gets
-                # called again and its sweep never gets another chance to run.
-                # That's the actual reason candidate 2+ locked up under real
-                # memory pressure while candidate 1 didn't (a same-file fix was
-                # tried earlier today inside _install_auto_reserve itself, but
-                # it only ever runs once for the same reason and did not
-                # actually reach this loop - left in place, harmless, but this
-                # is the fix that matters). Runs once per candidate, not per
-                # step, so it does not reintroduce the per-step feedback loop
-                # H3AutoReserve's own pin exists to avoid.
-                # [2026-09-04, correction, same session] The manual VRAM sweep
-                # below was not enough on its own — confirmed by a real 4-candidate
-                # test: candidate 2's actual model load still only got ~13.2 GB
-                # usable, nearly identical to the broken run's ~13.5 GB. Reason:
-                # this sweep runs before several smaller VAE/text-encoder loads
-                # that happen first inside _run_pass, so most of what it clears is
-                # used up by those before the main model's own load is even
-                # reached — and H3AutoReserve's own proven sweep+reserve logic at
-                # THAT load point still never re-fires, because it only trusts its
-                # remembered (pinned) number after the first candidate. Fix: also
-                # clear that remembered number here, so H3AutoReserve's own
-                # already-working logic (the same one that gave candidate 1 its
-                # clean "cleared 19.0 GB of leftovers" load) runs fresh again for
-                # every candidate, instead of trusting a stale figure.
-                # [2026-09-04, third attempt, same session] The sys.modules name
-                # search above did not work either — confirmed by a real run:
-                # candidate 2 still loaded at ~13.6 GB usable, no "cleared X GB"
-                # line at all, meaning the search silently matched nothing (it
-                # fails quietly, not with an exception, so the earlier try/except
-                # never caught it). Guessing the module's registered name was the
-                # mistake both times. This version does not guess anything — it
-                # reaches _auto_session through the ACTUAL memory_required
-                # function already sitting on THIS run's own model object
-                # (installed by _install_auto_reserve when the Unified Loader
-                # first loaded it), via Python's own __globals__ on that function,
-                # which is guaranteed to be the real module namespace it runs
-                # against, not a name lookup that can miss.
                 try:
                     _mr = getattr(getattr(model, "model", None), "memory_required", None)
                     _sess = getattr(_mr, "__globals__", {}).get("_auto_session") if _mr is not None else None
@@ -4163,16 +2886,6 @@ class MuseMinimaxDirector:
                 candidate_audio[i] = c_audio
                 candidate_latents[i] = c_latent
 
-        # Seed Hunt is a scouting run, not a final one — main images/audio only ever
-        # mean "the one real generation" when no extra candidate ran. With one or more
-        # on, leaving them silently equal to candidate_1 invites wiring something
-        # downstream straight to what looks like a finished result when it's really
-        # just one of several unpicked scouts. Blocked (not populated with candidate_1)
-        # instead, so anything wired to them stops cleanly rather than running on the
-        # wrong thing. ExecutionBlocker(message) still fires ComfyUI's own
-        # "execution_error" event (a visible red error toast, confirmed from
-        # execution.py's execution_block_cb) — ExecutionBlocker(None) blocks silently
-        # instead; this log line is the only visible trace, in the console, not a popup.
         if any_candidate:
             log.info("[MuseMinimaxDirector] Seed Hunt is on — main images/audio outputs are blocked "
                       "(not a picked result). Use candidate_1..4 instead.")
@@ -4181,43 +2894,11 @@ class MuseMinimaxDirector:
         else:
             main_images, main_audio = images, audio
 
-        # Only meaningful when two_stage_seed_hunt_latent_only is on (that's the only
-        # path that ever populates chunk_stage1_latent) — otherwise every candidate's
-        # latent is None here.
-        #
-        # Deliberately NOT ExecutionBlocker here, unlike main_images/main_audio and
-        # candidate_images_out/candidate_audio_out below — those each feed exactly one
-        # dedicated downstream consumer per candidate, so blocking an unrun candidate's
-        # own branch is harmless and correctly scoped. All four candidate_N_latent
-        # outputs, though, feed a SINGLE shared node (Muse Minimax Refine) at once,
-        # regardless of which one is actually picked — and ComfyUI's own executor
-        # skips a node's function entirely if ANY of its inputs is an ExecutionBlocker
-        # (confirmed directly in execution.py's process_inputs: it scans every input
-        # first and bails before ever calling the node if it finds one), not just the
-        # unused one. So with fewer than 4 candidates run, 2-3 of Refine's four latent
-        # inputs would always be blockers, silently preventing Refine from running at
-        # all no matter which (even a real, fully-generated) candidate was picked —
-        # confirmed directly: a real 2-candidate run correctly generated candidates 1
-        # and 2, yet picking candidate 1 in Refine still did nothing, with no warning
-        # anywhere, because Refine's own execute() was never even called. A plain
-        # marker dict avoids that framework-level trap; Refine checks for the marker
-        # itself (see its own chosen_latent-is-unfilled check) and blocks cleanly only
-        # when the specific candidate actually picked is the unfilled one.
         candidate_latents_out = [
             lat if lat is not None else {"samples": None, "_muse_candidate_not_generated": True}
             for lat in candidate_latents
         ]
 
-        # candidates 2-4 that didn't run (candidate_total too low) used to fall back to
-        # a genuinely valid but zero-length IMAGE/AUDIO tensor here — technically not
-        # None, so a downstream Save/Preview node would happily "succeed" on 0 frames
-        # rather than stop, and its on-screen thumbnail would just keep showing
-        # whatever it last displayed from an earlier run. That stale thumbnail is
-        # easy to mistake for real output from THIS run (confirmed directly: a user's
-        # candidate 2/3 preview cards still showed a completely different outfit from
-        # a prior run after a pass that only generated candidates 1 and 4). Now uses
-        # the exact same ExecutionBlocker convention as the latents above, so an unrun
-        # candidate's image/audio outputs stop cleanly instead of silently no-op'ing.
         candidate_images_out = [
             img if img is not None else ExecutionBlocker(None) for img in candidate_images
         ]
@@ -4337,13 +3018,6 @@ _MUSE_MINIMAX_PROMPTGEN_SYSTEM_PROMPT = (
 )
 
 
-# Condensed from MiniMax's own official H3 prompt-example catalog (Notion doc,
-# "MiniMax H3: The Next-Gen Open-Weight Multimodal Generation Model"). Deliberately NOT the
-# full ~68KB catalog — dumping that wholesale into every call would compete with the six-section
-# format instructions above for the model's attention and inflate every request for no benefit
-# (this is exactly the class of problem that caused the earlier Gemini thinking-token truncation
-# bug). Instead this is a short, curated set of technique patterns worth reaching for, framed as
-# "use if it fits" rather than mandatory boilerplate.
 _MUSE_MINIMAX_PROMPTGEN_STYLE_REFERENCE = (
     "## Style & technique reference (optional inspiration, not required)\n\n"
     "Draw on these patterns from MiniMax's own official H3 prompt examples when the brief calls "
@@ -4374,12 +3048,6 @@ _MUSE_MINIMAX_PROMPTGEN_STYLE_REFERENCE = (
 )
 
 
-# One entry per H3 audio retention value — matches AUDIO_RETENTION_OPTIONS in the JS
-# (Voice Reference / Lip Sync / Partial Voice Match / Weak Reference), which shows
-# users those friendly names while still writing this exact literal token into the
-# prompt. Each gets its own wording since they mean genuinely different things: a
-# Voice Reference means new invented dialogue in a similar voice, Lip Sync means the
-# real recording IS the dialogue and should drive the performance verbatim, etc.
 _AUDIO_RETENTION_INSTRUCTIONS = {
     "reference": (
         "add one line to subject_definitions: <Audio {a}> is the voice reference for <Subject "
@@ -4410,14 +3078,6 @@ _AUDIO_RETENTION_INSTRUCTIONS = {
 
 
 def _muse_minimax_promptgen_audio_instruction(speaker_audio_map):
-    """speaker_audio_map is parallel to image_b64_list: None/falsy = no paired audio
-    for that image's Subject, or {"n": <dense Audio number>, "retention": <H3 token>,
-    "transcript_segments": [{"start": float, "end": float, "text": str}, ...]} (same
-    "Ref Audio N = Ref N's voice" positional convention the normal CUT-based compiler
-    already uses). transcript_segments comes from the Whisper "Transcribe" button and
-    is only meaningful for Lip Sync (fully_copy) — pacing off real timestamps rather
-    than dumping the whole transcript as one undifferentiated block, and rather than
-    leaving the model to invent pacing on its own. Returns "" when nothing is paired."""
     parts = []
     for i, entry in enumerate(speaker_audio_map or []):
         if not entry or not entry.get("n"):
@@ -4476,23 +3136,7 @@ async def muse_minimax_generate_scene_prompt_endpoint(request):
                 "within detailed_description instead of using <Subject N>/<Picture N> tags."
             )
         full_prompt += _muse_minimax_promptgen_audio_instruction(speaker_audio_map)
-        # Continuation context for chunk 2+: the previous chunk's own committed prompt,
-        # not just the brief in isolation, so the model actually knows what visual
-        # style, Subjects, and specific action were already established, and continues
-        # from that rather than restarting or repeating it. Deliberately not asked to
-        # reproduce the previous chunk's own subject_definitions/retention_analysis —
-        # each chunk still writes its own full six sections independently, this is only
-        # here to inform detailed_description's continuity.
         if previous_chunk_text:
-            # anchor_n must match what execute() actually assigns at render time:
-            # bg_index = len(char_ref_images), anchor_n = bg_index + 1 — i.e. one past
-            # however many reference images this chunk has, in the same order the base
-            # system prompt already numbers <Picture N> tags. image_b64_list here is the
-            # same reference-image set the real render will use, so this stays correct.
-            # Previously this cited a <Video 1> continuation reference — that mechanism
-            # was disabled in favor of the <Picture N> last-frame anchor (see the "TEST:"
-            # comment near chunk_ref_videos in execute()); this block was left pointing at
-            # the old tag, which no longer has a matching real reference at render time.
             anchor_n = len(image_b64_list) + 1
             full_prompt += (
                 "\n\nThis is a continuation of an already-established scene. Here is context "
@@ -4540,10 +3184,6 @@ async def muse_minimax_generate_scene_prompt_endpoint(request):
         return web.json_response({"status": "error", "message": str(e)}, status=500)
 
 
-# CPU-only by design (device="cpu"), same proven pattern already used by this repo's
-# own paced_voice_clone.py node — zero VRAM cost, safe to run alongside whatever's
-# loaded for the actual render. Models are cached per size so repeated clicks don't
-# reload weights from disk every time.
 _MUSE_MINIMAX_WHISPER_MODEL_CACHE = {}
 _MUSE_MINIMAX_WHISPER_MODEL_SIZES = ("tiny", "base", "small", "medium")
 
@@ -4556,18 +3196,7 @@ def _muse_minimax_get_whisper_model(model_size):
 
 
 def _muse_minimax_transcribe_sync(audio_path, model_size, trim_start_sec=0.0, trim_end_sec=None):
-    """Runs on a worker thread (see run_in_executor below) — blocking CPU work,
-    must never run directly on the aiohttp event loop. Returns Whisper's own
-    sentence/pause-based segments (start/end/text), which is exactly the real
-    pacing information used to build accurately-timed [Shot N] At MM:SS.mmm
-    breaks or timed CUTs, rather than one flat undifferentiated transcript."""
     model = _muse_minimax_get_whisper_model(model_size)
-    # Whisper must see the exact same time window selected on the main Ref Audio
-    # card, even when it reads an optional aligned vocals-only stem. Passing the
-    # complete stem here while H3 received only [In, Out) was a silent source of
-    # timestamp drift. faster-whisper accepts a mono float32 numpy waveform, so
-    # reuse the node's established PyAV trimming/decoding path and make timestamps
-    # naturally relative to the beginning of the selected generation window.
     audio_input = audio_path
     if float(trim_start_sec or 0.0) > 0.0 or trim_end_sec is not None:
         trimmed = _load_ref_audio_clip({

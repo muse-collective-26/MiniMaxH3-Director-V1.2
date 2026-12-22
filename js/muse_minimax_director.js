@@ -1,10 +1,6 @@
 const { app } = window.comfyAPI.app;
 const { api } = window.comfyAPI.api;
 
-// ComfyUI renders DOM widgets above the LiteGraph canvas. A wheel event whose
-// pointer is over that DOM layer never reaches the canvas, so the graph cannot
-// zoom even though the cursor is visibly over the node. Forward a faithful
-// copy to the real canvas while keeping click/drag/input handling local here.
 function forwardWheelToComfyCanvas(element) {
   element.addEventListener("wheel", (event) => {
     const canvas = app?.canvas?.canvas;
@@ -39,41 +35,12 @@ function forwardWheelToComfyCanvas(element) {
     canvas.dispatchEvent(forwarded);
   }, { passive: false });
 }
-// Muse Minimax Director — timeline UI.
-//
-// H3 has no chunk/segment concept in its own architecture — the whole clip comes from
-// one prompt in one sampling pass. So the ruler/track below is a real duration-proportioned
-// visual (drag block edges to change how much of the total clip each CUT gets, drag whole
-// blocks to reorder) but it only ever compiles down to prose + a soft "(~Xs)" pacing hint
-// per CUT — there's no actual per-segment sampling behind it, unlike the LTX timeline this
-// is visually modeled on.
-//
-// mode/clip/vae/duration_seconds/resolution_preset/ref_image_size are real native widgets
-// declared in the Python node — this file re-skins them into boxed sections rather than
-// managing separate state for them. Character/background reference images, and reference
-// video/audio clips, are all real uploaded files (via ComfyUI's own /upload/image endpoint,
-// same as LTX Director's audio/video tracks) with scrub + Set In/Set Out trim controls where
-// relevant — file path + trim window live in timeline_data; Python resolves/decodes them
-// (with PyAV for video/audio) at execute time. There are no graph sockets for any of this —
-// First/Last Frame and Hybrid modes have their own independent First Frame / Last Frame
-// upload slots (firstFrameImage/lastFrameImage), separate from the Ref 1..N character slots
-// and the Location slot(s) — the underlying H3 nodes already keep first_frame/last_frame on
-// a completely separate conditioning channel from ref_images, so there was never a real need
-// to double them up; that was only ever an earlier UI shortcut.
 
-// V1.4 exposes eight subject/object reference slots. MiniMax has nine image-reference slots total;
-// the active Location and each timed Guide also consume that same pool, so the backend
-// validates the actual per-chunk combination before generation. Keep this in sync with Python.
 const MAX_CHARACTER_SLOTS = 8;
-const MAX_LOCATION_SLOTS = 7; // 1 primary (always chunk 1) + up to 6 more
+const MAX_LOCATION_SLOTS = 7;
 const MAX_GUIDE_SLOTS = 4;
 const REF_AV_SLOTS = 3;
-// Floor for a single CUT's typed-in duration. Deliberately small — this only
-// bounds one CUT's own length, not how much room redistributing it needs
-// elsewhere (see _buildCutBlock's duration input, which pulls/gives that
-// difference across every other CUT in the chunk at once).
 const MIN_CUT_SECONDS = 0.3;
-// Taken out of the UI for now — not deleted, just hidden until it's wanted again.
 const SHOW_PROMPT_GEN = false;
 const HIDDEN_WIDGET_NAMES = ["timeline_data"];
 const BOXED_WIDGET_NAMES = [
@@ -87,29 +54,10 @@ const BOXED_WIDGET_NAMES = [
   "long_form_enabled", "long_form_project_id", "render_chunk_start", "render_chunk_end",
   "two_stage_enable_temporal_chunking", "raw_latent_carry_test",
 ];
-// seed_hunt stays in this list (so it's still found, hidden, and serialized) but is
-// never given a row of its own below — it's legacy-only now, kept purely so an old
-// saved workflow that had it on keeps running all 3 extra passes. candidate_count is
-// the real replacement: a single count (1-4), always running candidates 1..N in
-// sequence. An earlier version used three independent per-candidate booleans, which
-// let you tick e.g. only Candidate 4 and skip 2/3 — meaningless, since candidates are
-// just different random seeds, and it read backwards ("Candidate 4" looked like
-// "give me 4" but meant "just slot 4 alone"). Confirmed directly: a real run with
-// only "Candidate 4" ticked produced candidates 1 and 4 while candidates 2/3 silently
-// never ran.
-// "seed" uses a text input below (see _seedRow), not the generic number row — avoids
-// <input type="number">'s tendency to mangle very large integers into scientific
-// notation on display/edit. It's still ultimately a plain JS Number under the hood,
-// same as ComfyUI's own native seed widget — this doesn't add or remove precision
-// versus what the native widget already has, just a cleaner text-based editor for it.
 const MODE_REFERENCE_PREFIX = "Reference (Omni)";
 const MODE_FIRST_LAST_PREFIX = "First/Last Frame";
 const MODE_HYBRID_PREFIX = "Hybrid";
 
-// Fixed-vocabulary retention markers from MiniMax's own reference-mode prompt
-// guide (retention_analysis section) — visual markers apply to Subject/Picture/
-// Video, audio markers apply to Audio. Values are the literal English tokens the
-// guide requires; labels are just the friendlier on-screen text.
 const VISUAL_RETENTION_OPTIONS = [
   { value: "fully_preserved", label: "fully preserved" },
   { value: "partially_preserved", label: "partially preserved" },
@@ -123,35 +71,12 @@ const REFERENCE_FIT_OPTIONS = [
   { value: "stretch", label: "Stretch" },
 ];
 
-// Labels describe intent in plain terms ("what do you want this audio to do"),
-// not H3's own internal vocabulary — the underlying `value` is still the exact
-// literal token H3's retention_analysis section requires, unchanged. Prompt Gen
-// (see _muse_minimax_promptgen_audio_instruction in the Python backend) reads
-// this same value to pick the right instruction wording per option.
 const AUDIO_RETENTION_OPTIONS = [
   { value: "reference", label: "Voice Reference — new dialogue, same voice" },
   { value: "fully_copy", label: "Lip Sync — drive dialogue from this exact recording" },
   { value: "partially_copy", label: "Partial Voice Match — some traits carried over" },
   { value: "weak_reference", label: "Weak Reference — loose vibe only, not their real voice" },
 ];
-// Same underlying H3 retention tokens as VISUAL_RETENTION_OPTIONS, but with one
-// extra entry aimed specifically at the "duplicate this video, replace the
-// character" editing workflow — weak_reference explicitly means "no visible
-// content is reused," which contradicts what Editing source role is supposed to
-// do (keep the same scene/action, swap only the person), so that combination was
-// a real, confirmed trap. This gives it its own clearly-labeled preset (mapping
-// to partially_preserved, the correct marker for "scene stays, person changes")
-// rather than expecting users to reverse-engineer the right abstract term.
-// CORRECTED 2026-09-04: this used to have TWO entries sharing the identical
-// value "partially_preserved" — this clear one, and a plain generic
-// "partially preserved" duplicate lower down. Same value means identical
-// compiled behavior either way, but a <select> with two options at the same
-// value doesn't reliably keep the intended one visually selected after a
-// reload — confirmed directly: after a ComfyUI restart, this flipped to
-// showing the plain generic label instead of the clear one it was set to,
-// even though the actual retention token sent to H3 was unaffected. Removed
-// the duplicate entirely rather than patching the selection logic — there's
-// no reason to offer the same value twice under two different labels.
 const VIDEO_RETENTION_OPTIONS = [
   { value: "partially_preserved", label: "duplicate video, replace character (recommended for editing)" },
   { value: "fully_preserved", label: "fully preserved" },
@@ -163,17 +88,6 @@ const VIDEO_ROLE_OPTIONS = [
   { value: "editing_source", label: "Editing source (replace something in it)" },
   { value: "continuation_source", label: "Continuation source (extend from it)" },
 ];
-// Same four official H3 audio tokens as AUDIO_RETENTION_OPTIONS, but that array's
-// labels are written for a Ref Audio slot's own job — voice-cloning a character's
-// dialogue ("new dialogue, same voice"). A reference VIDEO's own embedded
-// soundtrack is usually music/beat/ambience, not a voice at all, so those labels
-// would be actively misleading here (2026-09-04: this control didn't exist before
-// today — the backend hardcoded this track to "reference" unconditionally, with no
-// way to select fully_copy and no wording that made sense for a non-voice track).
-// Deliberately scoped to ONLY the video block's own paired-audio row (added below,
-// gated on entry.includeAudio) — never touches the standalone Ref Audio slots
-// above, which keep AUDIO_RETENTION_OPTIONS and their own existing behavior
-// completely unchanged.
 const VIDEO_AUDIO_RETENTION_OPTIONS = [
   { value: "reference", label: "Reference — guides tone/rhythm, not copied into the final mix" },
   { value: "fully_copy", label: "Reuse exactly — becomes the final audio, drives timing/beat" },
@@ -202,7 +116,6 @@ const MMD_DEFAULT_WIDTH = 3000;
 const MMD_LOADING_HEIGHT = 120;
 
 function injectStyles() {
-  // Beta owns the shared Director stylesheet so load order cannot leave stale/smaller CSS active.
   document.getElementById("mmd-v12b-styles")?.remove();
   const style = document.createElement("style");
   style.id = "mmd-v12b-styles";
@@ -235,7 +148,6 @@ function injectStyles() {
   .mmd-gear-panel .mmd-box-row label { color: #9a9aae; font-size: 16px; }
   .mmd-gear-hint { color: #6a6a7c; font-size: 13px; line-height: 1.5; }
 
-  /* Boxed settings panel */
   .mmd-boxes-row { display: flex; gap: 14px; flex-wrap: wrap; }
   .mmd-box {
     flex: 1; min-width: 190px; background: #1e1e26; border: 1px solid #3a3a48;
@@ -245,24 +157,13 @@ function injectStyles() {
   .mmd-box-resolution { border-top-color: #33C481; }
   .mmd-box-sampling { border-top-color: #F0665B; }
   .mmd-box-reference { border-top-color: #B26BF7; }
-  /* Per-chunk section cards — same design language as the settings boxes above,
-     own accent colors so Style/Soundscape/Music/Timeline read as distinct,
-     clearly-bounded zones instead of blending into the chunk's background
-     (the exact complaint that prompted this: "the style box, you can't even
-     tell it's there"). */
   .mmd-box-style { border-top-color: #2DD4BF; }
   .mmd-box-soundscape { border-top-color: #E8A33D; }
   .mmd-box-timeline { border-top-color: #4FC3F7; }
-  /* Prompt Gen gets a full solid-colored border (not just the usual top accent
-     strip) plus a tinted background, so it reads as a clearly separate zone
-     rather than another same-looking settings box. */
   .mmd-box-promptgen {
     border: 2px solid #FF4FA3; border-top: 2px solid #FF4FA3; background: #24181f;
   }
   .mmd-box-promptgen .mmd-box-title { color: #FF4FA3; }
-  /* Generate/Regenerate/Commit — deliberately much bigger and bolder than the
-     other small utility buttons in this UI (Andy: "no one's gonna see" the
-     default size), solid pink fill so it can't blend into the dark background. */
   .mmd-promptgen-btn {
     width: 100%; background: #8F3765; border: none; color: #ffffff;
     border-radius: 8px; padding: 12px 0; font-size: 16px; font-weight: 700;
@@ -298,10 +199,6 @@ function injectStyles() {
   .mmd-number-step { background: #181820; border: 1px solid #343441; border-radius: 6px; color: #d4d4dc; cursor: pointer; font-size: 18px; }
   .mmd-number-step:hover { border-color: #4F8EF7; color: #fff; }
 
-  /* Real sliders (Duration/Chunk Size/Steps) — the mockup's own look, which the
-     first pass at this redesign skipped entirely and just left as plain number
-     boxes. Fill-to-thumb coloring is a JS-driven gradient (updateFill in
-     _sliderRow), not achievable in pure CSS for a range input. */
   .mmd-slider-row { padding: 12px 0; border-top: 1px solid #22222b; }
   .mmd-slider-row:first-of-type { border-top: none; }
   .mmd-slider-label { display: block; font-size: 16px; color: #9a9aa8; margin-bottom: 9px; }
@@ -339,13 +236,7 @@ function injectStyles() {
   }
   .mmd-style-input:focus { outline: none; border-color: #4F8EF7; }
 
-  /* Timeline / ruler */
   .mmd-chunks-wrap { display: flex; flex-direction: column; gap: 24px; }
-  /* Deliberately a stronger, more visible border+background than the inner
-     boxes (Style/Soundscape/Music/Timeline all nest inside this) — this is
-     the "everything about Chunk N in one clearly bounded unit" container, so
-     it needs to read at a glance as one card, not blend in with the canvas
-     the way a thin 1px border did before. */
   .mmd-chunk-section {
     border: 4px solid #ffffff; border-radius: 18px; padding: 24px; margin: 0 0 34px;
     background: #171720; box-shadow: 0 8px 24px rgba(0,0,0,0.38), inset 0 0 0 1px rgba(255,255,255,0.035);
@@ -472,11 +363,6 @@ function injectStyles() {
   .mmd-long-form-section .mmd-number-control { grid-template-columns: minmax(0, 1fr) 34px 34px; }
   .mmd-long-form-section .mmd-box-number { min-height: 32px; font-size: 15px !important; }
 
-  /* References row — grid, not flex-wrap. auto-fit (not auto-fill) is the part that
-     matters: auto-fill would reserve invisible empty column tracks when the width
-     doesn't divide evenly, leaving a gap instead of the row actually reaching the
-     edge; auto-fit collapses those empty tracks so the real columns stretch via 1fr
-     to consume 100% of the width, always equal size to each other, at any node size. */
   .mmd-char-row {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); gap: 10px;
   }
@@ -508,9 +394,6 @@ function injectStyles() {
   .mmd-chunk-location-section .mmd-char-slot { border-color: #F7B94F; }
   .mmd-chunk-av-card { width: 360px; min-width: 360px; max-width: 360px; }
   .mmd-chunk-av-section .mmd-chunk-asset-grid { grid-template-columns: repeat(auto-fill, minmax(360px, 360px)); }
-  /* Hybrid per-chunk layout: one full-width image line, then one full-width
-     audio/video line. Equal fractions retain the canvas width; taller cards and
-     contain-fit previews preserve far more of every uploaded image. */
   .mmd-chunk-image-line .mmd-chunk-asset-grid { grid-template-columns: repeat(13, minmax(0, 1fr)); }
   .mmd-chunk-frame-line .mmd-chunk-asset-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .mmd-chunk-media-line .mmd-chunk-asset-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
@@ -557,9 +440,6 @@ function injectStyles() {
     font-size: 14px; color: #9a9aaa; background: #1e1e26; border: 1px solid #3a3a48;
     border-radius: 8px; padding: 10px 12px; line-height: 1.5;
   }
-  /* Cut Timing readout — same #D1A6FA purple accent as the character/image
-     reference slots (.mmd-char-slot), so it reads as "belongs to this panel"
-     at a glance. */
   .mmd-cut-timing-box {
     background: #1e1e26; border: 1px solid #D1A6FA66; border-radius: 8px; padding: 8px 10px;
   }
@@ -572,9 +452,6 @@ function injectStyles() {
     font-family: "Consolas", "Menlo", monospace; line-height: 1.5; white-space: pre;
   }
 
-  /* Every image input is the same kind of visual reference, so First/Last,
-     Ref 1-7 and Location share one equal-card responsive grid. Cards wrap
-     instead of being squeezed when the node is narrowed. */
   .mmd-ref-grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     grid-auto-rows: 1fr; gap: 12px; align-items: stretch;
@@ -584,9 +461,6 @@ function injectStyles() {
   }
   .mmd-ref-grid .mmd-char-preview { height: 150px; }
   .mmd-ref-grid .mmd-char-preview img { object-fit: contain; }
-  /* First/Last Frame images are timeline composition anchors, not small
-     identity thumbnails. Give each one a responsive video-shaped viewport and
-     show the complete frame instead of cropping it into a shallow strip. */
   .mmd-ref-grid .mmd-fl-slot { min-height: 0; }
   .mmd-ref-grid .mmd-fl-slot .mmd-char-preview {
     height: auto; aspect-ratio: 16 / 9; min-height: 220px;
@@ -628,15 +502,11 @@ function injectStyles() {
   }
   .mmd-add-location-btn:hover { background: #24201a; border-color: #F7B94F; }
 
-  /* Reference video / audio slots */
   .mmd-av-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
   .mmd-av-slot {
     flex: 1; min-width: 220px; background: #1e1e26; border-radius: 10px;
     padding: 8px 10px; box-sizing: border-box; position: relative; transition: border-color 0.15s ease;
   }
-  /* Video refs = blue, audio refs = orange — kept visually distinct from the
-     purple image-reference slots above, per Andy's request to segment reference
-     types by color rather than everything sharing one purple. */
   .mmd-av-slot-video { border: 2px solid #4F8EF799; }
   .mmd-av-slot-video:hover { border-color: #4F8EF7; }
   .mmd-av-slot-video.mmd-filled { border-color: #4F8EF7; box-shadow: 0 0 0 1px rgba(79,142,247,0.25); }
@@ -690,10 +560,6 @@ function injectStyles() {
     background: #1a1420; border: 1px solid #FF4FA355;
   }
 
-  /* Small secondary selectors (retention markers, video role, CUT speaker) — kept
-     visually secondary via color/weight, NOT via tiny type — legibility comes
-     first. Options list styled explicitly too, since browsers otherwise render
-     a plain white system popup regardless of the select's own dark styling. */
   .mmd-mini-row {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     margin-top: 6px;
@@ -729,9 +595,6 @@ function injectStyles() {
     font-size: 15px; padding: 6px 8px; max-width: 62%; min-height: 32px; box-sizing: border-box;
   }
 
-  /* Overview readability scale. DOM widgets shrink with the ComfyUI canvas,
-     unlike the browser-native open select menu, so the source typography must
-     be deliberately larger to remain readable at normal workflow overview zoom. */
   .mmd-section-title, .mmd-box-title, .mmd-chunk-heading { font-size: 40px !important; line-height: 1.25; }
   .mmd-chunk-mode-select { font-size: 40px !important; line-height: 1.25; min-height: 64px; min-width: 430px; padding: 8px 16px; }
   .mmd-section-title .mmd-badge, .mmd-mode-pill { font-size: 25px !important; padding: 4px 9px; }
@@ -741,26 +604,17 @@ function injectStyles() {
   .mmd-lang-row label, .mmd-mini-row label { font-size: 34px !important; line-height: 1.3; }
   .mmd-box-select, .mmd-box-number, .mmd-slider-number, .mmd-lang-input,
   .mmd-mini-select { font-size: 34px !important; min-height: 60px; padding: 11px 14px; }
-  /* Native select popups are rendered outside ComfyUI's canvas transform. Keep their source size normal while the closed control remains enlarged for readability after the node itself is zoomed down. */
   .mmd-box-select option, .mmd-mini-select option { font-size: 18px !important; }
   .mmd-slider-row { padding: 19px 0; }
   .mmd-slider-label { margin-bottom: 13px; }
   .mmd-style-input, .mmd-cut-text { font-size: 34px !important; line-height: 1.5; }
-  /* Give each cut enough vertical editing room for multi-line action and
-     dialogue without forcing the textarea to scroll after only a few lines. */
   .mmd-track { height: 420px; }
   .mmd-cut-label, .mmd-cut-speaker-row label { font-size: 34px !important; }
-  /* [2026-09-05] The drag/delete icons on each CUT block never got included in
-     this readability-scale pass — they stayed at their original fixed 14px
-     while the CUT label text next to them grew to 34px, so at normal overview
-     zoom they were nearly invisible next to their own label. Match them to
-     the same scale as .mmd-cut-label above. */
   .mmd-cut-actions { gap: 16px !important; }
   .mmd-cut-actions svg { width: 32px !important; height: 32px !important; }
   .mmd-cut-duration-input, .mmd-speaker-chip { font-size: 28px !important; }
   .mmd-add-cut-bar, .mmd-add-chunk-bar, .mmd-delete-chunk-bar,
   .mmd-promptgen-btn, .mmd-analyze-btn, .mmd-add-location-btn { font-size: 34px !important; }
-  /* The three chunk actions form one compact footer, not three headline bars. */
   .mmd-chunk-actions .mmd-add-cut-bar,
   .mmd-chunk-actions .mmd-add-chunk-bar,
   .mmd-chunk-actions .mmd-delete-chunk-bar {
@@ -793,11 +647,6 @@ function injectStyles() {
   document.head.appendChild(style);
 }
 
-// Proven-safe widget hider, copied exactly from LTXInfiniteDirector's own
-// muse_director_v2.js — an earlier, simpler version of this (just setting
-// options.hidden + a bare computeSize override, no vueNodesMode guard, no draw
-// override) caused a white-screen crash / "failed to save workflow draft" on
-// this ComfyUI frontend. This guarded version is what actually works.
 function hideWidget(w) {
   if (!w) return;
   w.hidden = true;
@@ -805,7 +654,7 @@ function hideWidget(w) {
   w.options.hidden = true;
 
   if (!window.LiteGraph || !window.LiteGraph.vueNodesMode) {
-    w.computeSize = () => [0, -4]; // -4 cancels ComfyUI's hardcoded 4px widget padding
+    w.computeSize = () => [0, -4];
     if (!w._hiddenDrawHooked) {
       w._origDraw = w.hasOwnProperty("draw") ? w.draw : undefined;
       w._hiddenDrawHooked = true;
@@ -817,9 +666,6 @@ function hideWidget(w) {
   if (w.callback) w.callback(w.value);
 }
 
-// Reference video/audio clips are real uploaded files (not base64, unlike the small
-// character portraits) — same ComfyUI /upload/image endpoint LTX Director's own
-// audio/video tracks use (it accepts any file type despite the name).
 async function uploadRefFile(file) {
   const body = new FormData();
   body.append("image", file);
@@ -868,9 +714,6 @@ async function extractAudioPeaks(file, numPeaks = 120) {
 }
 
 class MinimaxTimelineEditor {
-  // Concrete worked examples for the Base URL / Model placeholders, per provider —
-  // "blank = provider default" alone doesn't show a first-time user what a filled-in
-  // value is actually supposed to look like.
   static _promptGenPlaceholders(provider) {
     switch (provider) {
       case "lmstudio":
@@ -908,16 +751,6 @@ class MinimaxTimelineEditor {
     } catch (e) {
       parsed = {};
     }
-    // A workflow saved before this node gained a new required widget (resize_method,
-    // seed_hunt, etc.) has its widgets_values array positionally misaligned when
-    // loaded against the current INPUT_TYPES order — ComfyUI restores widget values
-    // by position, not by name, so timeline_data's slot can end up holding some
-    // other widget's saved value instead of real JSON (e.g. a bare number).
-    // JSON.parse("3") succeeds (it's valid JSON), so the try/catch above doesn't
-    // catch this — it silently produces a non-object, which used to crash hard a
-    // few lines below and abort loading the entire workflow (reported directly by
-    // a user: "Cannot create property 'characters' on number '3'"). Guard for it
-    // explicitly instead.
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       console.warn("[MuseMinimaxDirector] timeline_data wasn't a valid object (got:", parsed,
         ") — this usually means an older saved workflow's widget values are misaligned with "
@@ -926,13 +759,6 @@ class MinimaxTimelineEditor {
       parsed = {};
     }
     if (!Array.isArray(parsed.characters)) parsed.characters = [];
-    // CUTs and Prompt Gen used to be one flat timeline shared across every H3 call —
-    // built the day chunking's real weakness became clear: a CUT spanning multiple
-    // chunks got duplicated verbatim into each one, so chunk 2+ looked like a repeat
-    // of chunk 1 instead of a continuation. Each chunk now owns its own independent
-    // CUTs and Prompt Gen state. Nothing had been saved under the old flat format in
-    // real use yet, so this is a minimal safety net, not a real migration project —
-    // if it's ever hit, the whole old flat CUT list becomes Chunk 1 as-is.
     if (!Array.isArray(parsed.chunks) || parsed.chunks.length === 0) {
       const oldSegments = Array.isArray(parsed.segments) && parsed.segments.length > 0
         ? parsed.segments
@@ -950,17 +776,6 @@ class MinimaxTimelineEditor {
     delete parsed.prompt_gen_brief;
     delete parsed.prompt_gen_draft_text;
     delete parsed.prompt_gen_committed_text;
-    // style_line / overall_soundscape / non_diegetic_music used to be one flat
-    // set shared across every chunk — same class of problem the CUTs/Prompt Gen
-    // migration above already solved: a real 60s multi-chunk test showed the
-    // model still being told "corridor" for a chunk whose story had already
-    // moved into a completely different room, because the single global style
-    // line couldn't follow it. Each chunk now owns its own independent
-    // style/soundscape/music. The old global value (if any) becomes chunk 1's
-    // starting point only — later chunks deliberately start blank rather than
-    // inheriting it, so a stale value can never silently carry into a chunk it
-    // no longer describes (see _blankChunk's own comment for why "blank" beats
-    // "inherited").
     if (typeof parsed.style_line === "string" && parsed.style_line && !parsed.chunks[0].style_line) {
       parsed.chunks[0].style_line = parsed.style_line;
     }
@@ -980,10 +795,6 @@ class MinimaxTimelineEditor {
       if (typeof c.prompt_gen_brief !== "string") c.prompt_gen_brief = "";
       if (typeof c.prompt_gen_draft_text !== "string") c.prompt_gen_draft_text = "";
       if (typeof c.prompt_gen_committed_text !== "string") c.prompt_gen_committed_text = "";
-      // Six-section MiniMax H3 prompt-format fields, per chunk — see MiniMax's
-      // own reference-mode prompt-writing guide. overall_soundscape/
-      // non_diegetic_music are their own two required sections in that format
-      // (ambience/physical sound vs audience-only score).
       if (typeof c.style_line !== "string") c.style_line = "";
       if (c.generation_mode === "Hybrid") c.generation_mode = "First/Last Frame";
       if (!["Reference", "First/Last Frame"].includes(c.generation_mode)) c.generation_mode = "Reference";
@@ -1005,11 +816,6 @@ class MinimaxTimelineEditor {
       if (typeof c.non_diegetic_music !== "string") c.non_diegetic_music = "";
     });
     if (typeof parsed.background !== "object" || parsed.background === null) parsed.background = {};
-    // Location redesign: a single global `background` + Hybrid-mode-only
-    // hybridFirstFrame/hybridLastFrame became a real per-chunk `locations` list
-    // and independent firstFrameImage/lastFrameImage shared by both First/Last
-    // Frame and Hybrid modes (Ref 1/Ref 2 no longer double as FFLF pins).
-    // Migrate a workflow saved before this change once, on load.
     if (!Array.isArray(parsed.locations)) parsed.locations = [];
     if (parsed.locations.length === 0 && parsed.background && (parsed.background.file || parsed.background.image_b64)) {
       parsed.locations = [{ ...parsed.background, chunk: 1 }];
@@ -1041,25 +847,13 @@ class MinimaxTimelineEditor {
     while (parsed.refVideos.length < REF_AV_SLOTS) parsed.refVideos.push(null);
     if (!Array.isArray(parsed.refAudios)) parsed.refAudios = [];
     while (parsed.refAudios.length < REF_AV_SLOTS) parsed.refAudios.push(null);
-    // Existing bottom-panel assets predate explicit sharing. Preserve their previous
-    // global behaviour once; newly uploaded assets start unshared until ticked.
     if (!parsed.shared_assets_v2) {
       for (const list of [parsed.characters, parsed.locations, parsed.refVideos, parsed.refAudios]) {
         for (const entry of (list || [])) if (entry && (entry.file || entry.image_b64)) entry.shared = true;
       }
       parsed.shared_assets_v2 = true;
     }
-    // dialogue_language feeds every <d>[Language]...</d> dialogue tag — stays
-    // global, unlike style/soundscape/music, since the spoken language doesn't
-    // change scene to scene the way setting/ambience does.
     if (typeof parsed.dialogue_language !== "string" || !parsed.dialogue_language) parsed.dialogue_language = "English";
-    // Prompt Gen's brief/draft/committed text is per-chunk now (see the chunk
-    // migration above) — provider/backend settings stay global, since there's no
-    // reason to reconfigure which LLM answers per chunk, only what it's asked.
-    // Deliberately separate from analyze_provider/base_url/model (the per-image Analyze
-    // button's settings) — writing a full six-section scene prompt is a harder task than
-    // a one-sentence caption, so people may want a bigger/slower model here while keeping
-    // a small fast one for Analyze.
     if (typeof parsed.prompt_gen_provider !== "string") parsed.prompt_gen_provider = "ollama";
     if (typeof parsed.prompt_gen_base_url !== "string") parsed.prompt_gen_base_url = "";
     if (typeof parsed.prompt_gen_model !== "string") parsed.prompt_gen_model = "";
@@ -1089,10 +883,6 @@ class MinimaxTimelineEditor {
     }, 750);
   }
 
-  // ── Save / Load timeline as a standalone JSON file ──────────────────────
-  // Purely client-side — this.timeline is already the exact object serialized
-  // into timeline_data, so a file round-trip is just stringify/parse, no
-  // server route needed the way image/video uploads require one.
   _downloadTimelineJSON(filename) {
     const blob = new Blob([JSON.stringify(this.timeline, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -1105,12 +895,6 @@ class MinimaxTimelineEditor {
     URL.revokeObjectURL(url);
   }
 
-  // Chromium browsers support a real native "choose folder + filename" save
-  // dialog via showSaveFilePicker — plain <a download> can't do this (a
-  // webpage silently picking where to write files on disk would be a real
-  // security hole), so this is the only way to get an actual location prompt.
-  // Falls back to the old download-to-Downloads-folder behavior wherever
-  // showSaveFilePicker isn't available (e.g. Firefox).
   async _saveTimelineWithPicker(suggestedName) {
     if (window.showSaveFilePicker) {
       try {
@@ -1123,7 +907,7 @@ class MinimaxTimelineEditor {
         await writable.close();
         return;
       } catch (err) {
-        if (err.name === "AbortError") return; // user cancelled the dialog, not an error
+        if (err.name === "AbortError") return;
         console.error("[MuseMinimaxDirector] Save dialog failed, falling back to direct download", err);
       }
     }
@@ -1186,19 +970,12 @@ class MinimaxTimelineEditor {
     this.container.innerHTML = "";
     this.container.appendChild(this._buildSettingsBoxes());
 
-    // Style / Soundscape / Music used to live here as one global set of fields
-    // for the whole timeline — moved into each chunk section below (see
-    // _buildChunkSection) since a single global value can't follow the story
-    // once it moves past chunk 1 (confirmed directly on a real 60s test).
 
     const cutsTitle = document.createElement("div");
     cutsTitle.className = "mmd-section-title";
     cutsTitle.innerHTML = `Timeline <span class="mmd-badge">drag edges to time, drag blocks to reorder</span>`;
     this.container.appendChild(cutsTitle);
 
-    // One ruler+track+CUTs section per H3 generation call — each chunk's CUTs are
-    // independent, so chunk 2 never inherits or repeats chunk 1's content the way
-    // a single CUT spanning a chunk boundary used to. Populated by renderTimeline().
     this.chunksWrap = document.createElement("div");
     this.chunksWrap.className = "mmd-chunks-wrap";
     this.container.appendChild(this.chunksWrap);
@@ -1208,13 +985,6 @@ class MinimaxTimelineEditor {
     hint.textContent = "Total Duration longer than Chunk Size splits the render into multiple H3 calls, shown as separate chunk sections below — block widths within a chunk are a pacing guide only, compiled into each CUT's own \"(~Xs)\" hint.";
     this.container.appendChild(hint);
 
-    // [2026-09-06] Was a "📷 References" heading with a tiny ⚙ gear button that
-    // toggled this same settings content hidden/shown, squeezed in between the
-    // heading and the actual reference picture grid — confirmed via real user
-    // feedback nobody ever noticed the gear existed. Now its own permanently
-    // visible "⚙️ Settings" section, placed above References entirely, so
-    // References is immediately followed by its own picture grid with nothing
-    // in between, and Settings is impossible to miss.
     this.settingsTitle = document.createElement("div");
     this.settingsTitle.className = "mmd-section-title";
     this.settingsTitle.style.marginTop = "4px";
@@ -1246,16 +1016,6 @@ class MinimaxTimelineEditor {
     this._toggleReferenceBox();
   }
 
-  // Ported directly from the Combo/TwoStage node's own working V2 dashboard
-  // (already proven there, including having already hit and fixed the exact
-  // same "collapses into a tiny extremely tall column" failure this went
-  // through) rather than re-deriving node auto-sizing from scratch a fifth
-  // time. ResizeObserver — not getBoundingClientRect polling — is the actual
-  // fix: it fires on real layout changes to the container itself and isn't
-  // subject to whatever async delay ComfyUI's canvas-transform attachment has
-  // for getBoundingClientRect. offsetHeight/scrollHeight (not
-  // getBoundingClientRect) are layout-box measurements, unaffected by that
-  // same attachment timing.
   _attachAutoResize(timelineWidget) {
     this.timelineWidget = timelineWidget;
     if (this._resizeObserver) this._resizeObserver.disconnect();
@@ -1267,7 +1027,6 @@ class MinimaxTimelineEditor {
   }
 
   _beginLayout() {
-    // Ignore stale saved heights; measure only the natural-flow inner editor.
     this._contentHeight = MMD_LOADING_HEIGHT;
     this.container.style.visibility = "hidden";
     this.layoutShell.style.maxHeight = `${MMD_LOADING_HEIGHT}px`;
@@ -1277,7 +1036,6 @@ class MinimaxTimelineEditor {
       ? savedWidth : MMD_DEFAULT_WIDTH;
     this.node.setSize([width, MMD_LOADING_HEIGHT + 70]);
     clearTimeout(this._layoutTimeout);
-    // Fail open if this frontend defers attaching an off-screen DOM widget.
     this._layoutTimeout = setTimeout(() => {
       this._revealLayout();
       this._scheduleNodeResize();
@@ -1302,8 +1060,6 @@ class MinimaxTimelineEditor {
     if (this._layoutDisposed || !this.timelineWidget || !this.node?.setSize) return;
     if (this._resizeFrame) cancelAnimationFrame(this._resizeFrame);
     this._resizeFrame = requestAnimationFrame(() => {
-      // A second frame lets textarea drag-resizes and freshly rebuilt
-      // reference media settle before measuring.
       this._resizeFrame = requestAnimationFrame(() => {
         if (!this.container.isConnected || this.container.offsetWidth < 560) return;
         const contentHeight = Math.max(
@@ -1311,12 +1067,6 @@ class MinimaxTimelineEditor {
           this.container.scrollHeight || 0,
           640,
         );
-        // Never derive from this.node.size[1] here — that's exactly the
-        // self-referential feedback loop that shipped and grew a real saved
-        // node to over 1.5 million pixels tall: computeSize feeding the
-        // node's own current height back into itself, compounding on every
-        // layout pass. contentHeight above is measured fresh from the DOM
-        // every time, never from the node's own prior size.
         const width = Math.max(this.node.size?.[0] || 560, 560);
         const height = Math.ceil(contentHeight + 70);
         this._contentHeight = contentHeight;
@@ -1329,7 +1079,6 @@ class MinimaxTimelineEditor {
     });
   }
 
-  // ── Boxed settings panel (re-skins the real native widgets) ────────────────
   _buildSettingsBoxes() {
     const row = document.createElement("div");
     row.className = "mmd-boxes-row";
@@ -1368,10 +1117,6 @@ class MinimaxTimelineEditor {
       }));
     }
     if (this.realWidgets.duration_seconds) {
-      // Back to being the one source of truth for chunk count/length (Total
-      // Duration ÷ Chunk Size, uniform chunks, same as originally) — the
-      // independent-per-chunk-length model this briefly became was over-
-      // correcting for a narrower bug (see _applyDurationChunkSizeChange).
       box.appendChild(this._sliderRow("Total Duration (s)", this.realWidgets.duration_seconds, "#4F8EF7", (previousValue) => {
         this._applyDurationChunkSizeChange(() => { this.realWidgets.duration_seconds.value = previousValue; });
         this.renderTimeline();
@@ -1385,15 +1130,6 @@ class MinimaxTimelineEditor {
         this.renderReferences();
       }));
     }
-    // Always built (not conditionally appended) so it has a stable element to
-    // show/hide in place — matches refSubBox's pattern in _buildResolutionBox.
-    // Visibility is re-checked live from every place that can change either
-    // half of its condition (mode select above, Ref Audio retention dropdown,
-    // Ref Audio slot delete), not just once at build time — a stale build-time
-    // check let this panel (and its still-true long_form_enabled underneath)
-    // survive a mode/retention change invisibly, which is exactly what threw
-    // "Long-Form Resume is available only for Reference/Hybrid Lip Sync
-    // renders." at Run on 2026-09-03 with no visible checkbox left to explain it.
     this.longFormBox = this._buildLongFormProjectBox();
     box.appendChild(this.longFormBox);
     this._updateLongFormVisibility();
@@ -1406,12 +1142,6 @@ class MinimaxTimelineEditor {
     return entries.some(entry => entry && entry.file && (entry.retention || "reference") === "fully_copy");
   }
 
-  // Single source of truth for whether "Lip Sync — Long-Form Resume" should be
-  // visible at all: Reference/Hybrid mode AND at least one Lip Sync Ref Audio —
-  // the exact same condition the Python backend enforces at execute() time.
-  // Also forces long_form_enabled off the moment the condition stops holding,
-  // so a checkbox ticked under an old mode/retention can never survive hidden
-  // and silently fail the run later — hiding the button alone isn't enough.
   _updateLongFormVisibility() {
     if (!this.longFormBox) return;
     const shouldShow = (this.isReferenceMode() || this.isHybridMode()) && this._hasLipSync();
@@ -1465,15 +1195,6 @@ class MinimaxTimelineEditor {
     this._loadingLongFormProject = true;
     this.timeline = this._parseTimeline(JSON.stringify(project.timeline || {}));
     for (const [name, value] of Object.entries(project.widgets || {})) if (this.realWidgets[name] && name !== "timeline_data") this.realWidgets[name].value = value;
-    // Fixed 2026-09-02: this used to force long_form_enabled true unconditionally
-    // on every project load — confirmed as a real bug, causing "Long-Form Resume
-    // is available only for Reference/Hybrid Lip Sync renders" to fire on runs
-    // where the visible "Save resumable project" checkbox looked unticked (the
-    // checkbox reflects the real widget, but this line was silently overriding
-    // it behind the user's back). Loading a project to inspect/resume it should
-    // not unilaterally decide this run saves/continues as that project — leave
-    // the checkbox as the single source of truth; only populate the project ID
-    // so Load/Save target the right project once the user does tick it.
     this.realWidgets.long_form_project_id.value = project.project_id;
     this.realWidgets.render_chunk_start.value = Math.min((project.completed_chunk || 0) + 1, this.timeline.chunks.length || 1);
     this.realWidgets.render_chunk_end.value = Math.min(this.timeline.chunks.length || 1, (project.completed_chunk || 0) + 4);
@@ -1530,13 +1251,6 @@ class MinimaxTimelineEditor {
       }
     }
 
-    // Reference Settings folded in here — used to be its own box, but with only
-    // Ref Image Size + Dialogue Language in it (and Ref Image Size hidden outside
-    // Reference mode besides), it was too thin to justify a fourth box on its own.
-    // Only Ref Image Size is genuinely Reference-mode-only; Dialogue Language
-    // previously shared its box and inherited the same mode-based hide — kept
-    // identical here via refSubBox's own toggle, not the whole Resolution box
-    // (which must always stay visible in every mode).
     this.refSubBox = document.createElement("div");
     const refTitle = document.createElement("div");
     refTitle.className = "mmd-box-title";
@@ -1572,16 +1286,6 @@ class MinimaxTimelineEditor {
     if (this.realWidgets.steps) box.appendChild(this._sliderRow("Steps", this.realWidgets.steps, "#F0665B"));
     if (this.realWidgets.seed) box.appendChild(this._seedRow(this.realWidgets.seed));
     if (this.realWidgets.control_after_generate) box.appendChild(this._selectRow("After Generate", this.realWidgets.control_after_generate));
-    // seed_hunt itself is legacy-only now (see BOXED_WIDGET_NAMES comment) — never
-    // given a row of its own here. enable_seed_hunt is the real on/off switch —
-    // candidate_count only matters once this is on, and is greyed out (not just
-    // hidden) below when it's off, so it's visually obvious it's inert rather than
-    // silently ignored. Confirmed directly as a real, reported problem: candidate_count
-    // alone used to decide whether Seed Hunt ran at all, which meant a plain number
-    // silently rerouted which output socket carried real data (main images/audio vs
-    // candidate_1..4) with no visible on/off state anywhere in the UI. Orthogonal to
-    // Latent-Only Scouting below — that decides what each pass that runs actually
-    // does, this decides whether/how many run at all.
     if (this.realWidgets.enable_seed_hunt || this.realWidgets.candidate_count) {
       const label = document.createElement("div");
       label.className = "mmd-box-subtitle";
@@ -1639,19 +1343,8 @@ class MinimaxTimelineEditor {
     return box;
   }
 
-  // Hybrid Continuation and Seam Interpolation Frames rows are hidden for now
-  // (not removed) — their widgets stay registered via BOXED_WIDGET_NAMES so
-  // they're still cleanly hidden native widgets rather than leaking as raw
-  // unstyled ones, they just don't get a visible row anywhere. Whatever value
-  // each already has (e.g. Seam Interpolation Frames' saved 2) keeps applying
-  // either way — this only hides the controls, it doesn't reset or disable them.
   _toggleReferenceBox() {
     if (this.refSubBox) this.refSubBox.style.display = (this.isReferenceMode() || this.isHybridMode()) ? "block" : "none";
-    // Soundscape/Music used to be Reference-mode-only (H3's First/Last Frame
-    // checkpoint never encodes reference audio), but the base-mode prompt format
-    // (T2VA/I2VA/FL2VA/L2VA) has its own overall_soundscape/non_diegetic_music
-    // sections too, per MiniMax's own guide — so this box now stays visible in
-    // both modes.
   }
 
   _selectRow(labelText, widget, onChange) {
@@ -1665,10 +1358,6 @@ class MinimaxTimelineEditor {
     select.className = "mmd-box-select";
     let opts = widget.options?.values;
     if (!Array.isArray(opts)) opts = Array.isArray(widget.options) ? widget.options : [];
-    // [2026-09-24] Saved value not in the current list (e.g. a model file that was
-    // renamed/removed) — show it as missing instead of letting the browser silently
-    // display the first option. Otherwise the box looks fixed while widget.value is
-    // still the old name, and picking the only real option never fires "change".
     if (widget.value != null && widget.value !== "" && !(opts || []).includes(widget.value)) {
       const missing = document.createElement("option");
       missing.value = widget.value;
@@ -1692,12 +1381,6 @@ class MinimaxTimelineEditor {
     return rowEl;
   }
 
-  // Real slider + synced number box, matching the reference mockup — used for
-  // widgets with a sensible bounded drag range (Duration, Chunk Size, Steps).
-  // accentColor should match the box's own border-top-color so the thumb/fill
-  // reads as belonging to that category. The fill-to-thumb coloring is a JS
-  // gradient recomputed on every input, since a plain <input type=range> can't
-  // express "filled up to the current value" in pure CSS.
   _sliderRow(labelText, widget, accentColor, onChange) {
     const rowEl = document.createElement("div");
     rowEl.className = "mmd-slider-row";
@@ -1754,16 +1437,6 @@ class MinimaxTimelineEditor {
     });
     updateFill();
 
-    // [2026-09-05] Added: this slider/number pair is only synced from the
-    // widget's value here, at construction time — nothing re-reads widget.value
-    // afterward. Code elsewhere (Add Chunk / Delete Chunk / auto-insert-for-
-    // video) sets widget.value directly to grow/shrink Total Duration without
-    // going through this row's own slider/number inputs, so the on-screen
-    // number went stale — the underlying value was actually correct, the
-    // display just never got told to catch up. Stash a sync function on the
-    // widget itself so any code that changes widget.value programmatically can
-    // call _syncWidgetSliderUI(widget) right after, and this row (and any
-    // other _sliderRow built for the same widget) updates immediately.
     widget._mmdSyncUI = (val) => {
       slider.value = val;
       number.value = val;
@@ -1776,7 +1449,6 @@ class MinimaxTimelineEditor {
     return rowEl;
   }
 
-  // [2026-09-05] Added — see the _mmdSyncUI comment in _sliderRow above.
   _syncWidgetSliderUI(widget) {
     if (widget && widget._mmdSyncUI) widget._mmdSyncUI(widget.value);
   }
@@ -1819,8 +1491,6 @@ class MinimaxTimelineEditor {
     const stepBy = (direction) => {
       const current = Number(widget.value);
       if (allowed) {
-        // Walk the official H3 table by index. Comparing floats by greater/less
-        // allowed Comfy's 0.1 normalization to skip 1.0 after the legal 0.98 value.
         let nearestIndex = 0;
         for (let i = 1; i < allowed.length; i++) {
           if (Math.abs(allowed[i] - current) < Math.abs(allowed[nearestIndex] - current)) nearestIndex = i;
@@ -1860,9 +1530,6 @@ class MinimaxTimelineEditor {
     return rowEl;
   }
 
-  // Small secondary select bound directly to a timeline_data object field (not a
-  // real ComfyUI widget) — used for retention markers and video role, which only
-  // exist in timeline_data, not as node inputs.
   _miniSelectRow(labelText, currentValue, options, onChange) {
     const rowEl = document.createElement("div");
     rowEl.className = "mmd-mini-row";
@@ -1888,8 +1555,6 @@ class MinimaxTimelineEditor {
     return rowEl;
   }
 
-  // Feeds every <d>[Language]...</d> dialogue tag in the compiled prompt — lives in
-  // timeline_data, not a real widget, same as style_line.
   _dialogueLanguageRow() {
     const rowEl = document.createElement("div");
     rowEl.className = "mmd-lang-row";
@@ -1931,13 +1596,6 @@ class MinimaxTimelineEditor {
     });
     rowEl.appendChild(input);
 
-    // ComfyUI's native "control_after_generate" (fixed/increment/decrement/randomize)
-    // mutates widget.value directly right after each queued prompt, to preview the
-    // next run's seed — it does NOT go through widget.callback. Since this row only
-    // read widget.value once at build time, that mutation was invisible here and the
-    // displayed number went stale after the first randomize. Re-defining the property
-    // with our own accessor catches every future write, from any source, and mirrors
-    // it into the input live.
     let currentValue = widget.value;
     Object.defineProperty(widget, "value", {
       configurable: true,
@@ -1951,37 +1609,19 @@ class MinimaxTimelineEditor {
     return rowEl;
   }
 
-  // ── Timeline / ruler ─────────────────────────────────────────────────────
   get durationSeconds() {
     return this.realWidgets.duration_seconds ? Number(this.realWidgets.duration_seconds.value) || 10 : 10;
   }
 
   get chunkSizeSeconds() {
-    // Same ceiling as the Python side's own chunk_duration_seconds widget (max 15,
-    // H3's own single-call limit) and the same math as _bucket_segments_into_chunks
-    // there — this MUST stay identical to the backend's own arithmetic, since the
-    // whole point of per-chunk sections is that what you see here is what actually
-    // renders as separate H3 calls.
     const v = this.realWidgets.chunk_duration_seconds ? Number(this.realWidgets.chunk_duration_seconds.value) : 10;
     return Math.min(15, v || 10);
   }
 
-  // Back to being derived from Total Duration / Chunk Size (ceiling division) —
-  // the one source of truth for chunk count, same as originally. Add Chunk /
-  // Delete Chunk (see below) are shortcuts that move Total Duration by exactly
-  // one Chunk Size rather than an independent way to set chunk count.
   _numChunks() {
     return Math.max(1, Math.ceil(this.durationSeconds / this.chunkSizeSeconds));
   }
 
-  // Deliberately blank style_line/overall_soundscape/non_diegetic_music on a
-  // new chunk rather than inheriting the previous chunk's — an inherited value
-  // is just as capable of going stale and unnoticed as the old single global
-  // field was (confirmed directly: a real 60s test had every chunk describing
-  // "corridor" long after the story had moved to a different room). Blank is
-  // visibly "you haven't set this yet"; the Copy-from-previous button next to
-  // each field in _buildChunkSection is the explicit, one-click way to reuse
-  // wording that genuinely hasn't changed, without it happening silently.
   _blankChunk() {
     return {
       segments: [{ prompt: "", weight: 1 }],
@@ -2003,12 +1643,6 @@ class MinimaxTimelineEditor {
     };
   }
 
-  // Safe, general-purpose sync — only ever GROWS timeline.chunks to match the
-  // current Total Duration / Chunk Size math, never removes anything. Called
-  // from renderTimeline on every render, so it must never pop a confirm()
-  // dialog or do anything destructive/interactive; see
-  // _applyDurationChunkSizeChange for the explicit, user-triggered version
-  // that can actually shrink the array.
   _syncChunkCount() {
     const numChunks = this._numChunks();
     while (this.timeline.chunks.length < numChunks) {
@@ -2017,13 +1651,6 @@ class MinimaxTimelineEditor {
     this.commitChanges();
   }
 
-  // Total Duration / Chunk Size slider onChange only: actually removes
-  // trailing chunk(s) when the new math implies fewer than before — this was
-  // the real original bug (shrinking duration used to only ever leave a chunk
-  // stuck and invisible-but-still-present, never actually gone). Confirms
-  // first if any chunk about to be dropped still has real CUT text; on
-  // cancel, onCancelRevert puts the widget back to its previous value so the
-  // mismatch can't linger and re-prompt on the next render.
   _applyDurationChunkSizeChange(onCancelRevert) {
     const numChunks = this._numChunks();
     if (this.timeline.chunks.length > numChunks) {
@@ -2043,8 +1670,6 @@ class MinimaxTimelineEditor {
     this._syncChunkCount();
   }
 
-  // Display-only — the compiled prompt's own "(~Xs)" pacing hint always stays
-  // in seconds regardless of this toggle (H3 itself only understands seconds).
   _formatDuration(seconds) {
     if (this.timeline.display_mode === "frames") {
       return Math.round(seconds * 24) + "f";
@@ -2052,11 +1677,6 @@ class MinimaxTimelineEditor {
     return seconds.toFixed(1) + "s";
   }
 
-  // Mirrors _bucket_segments_into_chunks's own bounds math on the Python side
-  // exactly (same ceiling division, same "last chunk absorbs the remainder",
-  // same folding of an under-4s trailing remainder into the previous chunk) —
-  // this MUST stay identical to the backend, since what's shown here as chunk
-  // sections is meant to be exactly what renders as separate H3 calls.
   _chunkBoundsSeconds() {
     const duration = this.durationSeconds;
     const chunkSize = this.chunkSizeSeconds;
@@ -2076,25 +1696,6 @@ class MinimaxTimelineEditor {
     return bounds;
   }
 
-  // Shortcut for "Total Duration += Chunk Size" — appends one more chunk's
-  // worth of content at the end and grows Total Duration to match. Chunks are
-  // uniform slices of Total Duration again, not independent lengths, so this
-  // always adds capacity at the end regardless of which chunk's own button was
-  // clicked — there's no "insert in the middle" once every chunk is the same
-  // length.
-  // 2026-09-04: fires automatically whenever a video ref's Set Out is actually
-  // edited (button or typed value — see the two call sites), not just from a
-  // manual button someone has to know exists. Confirmed directly this matters
-  // for people other than the one person who understands the node's internals:
-  // a manual-only trigger is exactly the kind of "you had to already know the
-  // trick" behavior that doesn't work for someone else picking this node up.
-  // Only ever ADDS chunks (never removes) and only when the new window
-  // genuinely needs more than what already exists, so trimming Set Out back
-  // down never deletes a chunk someone may have already written CUT text
-  // into. Leaves entry._autoChunkNote set so the panel can show what just
-  // happened and why — silently changing Duration and adding chunks behind a
-  // simple "type a number" action would be its own kind of confusing
-  // otherwise.
   _autoInsertChunksForVideo(entry) {
     const start = parseFloat(entry.trimStartSec) || 0;
     const end = parseFloat(entry.trimEndSec);
@@ -2134,10 +1735,6 @@ class MinimaxTimelineEditor {
     this.renderReferences();
   }
 
-  // Removes THIS chunk's own content (CUTs/style/soundscape/music) and shifts
-  // every later chunk's content up one slot, then shrinks Total Duration by
-  // one Chunk Size to match the new (one fewer) chunk count. Confirms first if
-  // this chunk still has real CUT text. Always leaves at least one chunk.
   _deleteChunk(chunkIdx) {
     if (this.timeline.chunks.length <= 1) {
       alert("Can't delete the last remaining chunk — clear its CUTs instead if you want it empty.");
@@ -2286,20 +1883,11 @@ class MinimaxTimelineEditor {
     actionRow.appendChild(deleteChunkBar);
 
     if (this.isHybridMode()) wrap.appendChild(this._buildHybridChunkInputs(chunkIdx, chunk));
-    // Chunk actions belong at the physical bottom of the card, after any
-    // per-chunk image/video/audio reference controls.
     wrap.appendChild(actionRow);
 
     return wrap;
   }
 
-  // Per-chunk Style / Overall Soundscape / Non-Diegetic Music — see the
-  // _blankChunk and _loadState comments for why these start blank on every
-  // new chunk instead of inheriting the previous chunk's wording.
-  // Same .mmd-box card language as the top settings boxes (_buildSettingsBoxes)
-  // and Prompt Gen — Style previously had no box at all (just a bare textarea),
-  // which is exactly why it "you can't even tell it's there" next to
-  // Soundscape/Music, which already had one. All three now match.
   _buildChunkStyleSoundBlock(chunkIdx, chunk) {
     const wrap = document.createElement("div");
     wrap.className = "mmd-chunk-style-wrap";
@@ -2378,10 +1966,6 @@ class MinimaxTimelineEditor {
     return wrap;
   }
 
-  // Explicit, one-click copy of the previous chunk's value into this chunk —
-  // deliberately not automatic. Saves retyping when the wording genuinely
-  // hasn't changed, but you see it land in the field and can still edit it,
-  // rather than it silently pre-filling and potentially going unnoticed.
   _copyFromPrevButton(chunkIdx, field) {
     const btn = document.createElement("button");
     btn.className = "mmd-analyze-btn mmd-copy-prev-btn";
@@ -2399,12 +1983,6 @@ class MinimaxTimelineEditor {
     return btn;
   }
 
-  // Multi-select, not single — a CUT is one shot, but a shot can have more than
-  // one person talking in it (a whole 5s clip is often one continuous shot with
-  // two or three characters in it, not one cut per line of dialogue). Whichever
-  // Ref chips are ticked here each get their own (Sx) tag wherever their own
-  // <Subject N> appears in this CUT's text, and each keeps their own paired
-  // voice (Ref Audio N <-> Ref N by position) automatically.
   _effectiveChunkCharacters(chunkIdx) {
     if (!this.isHybridMode()) return this.timeline.characters || [];
     const chunk = this.timeline.chunks[chunkIdx];
@@ -2481,9 +2059,6 @@ class MinimaxTimelineEditor {
     label.append(`CUT ${i + 1} · `);
     const otherSegs = chunk.segments.filter((sg, idx) => idx !== i);
     if (!otherSegs.length) {
-      // Only CUT in the chunk — nothing to trade duration with, so there's no
-      // meaningful "type an exact value" action; show the plain read-only
-      // figure instead of a box that can't actually do anything.
       label.append(`~${this._formatDuration(seconds)}`);
     } else {
       const durationInput = document.createElement("input");
@@ -2502,9 +2077,6 @@ class MinimaxTimelineEditor {
         const liveTotalWeight = chunk.segments.reduce((s, sg) => s + (sg.weight || 1), 0);
         const minWeight = (MIN_CUT_SECONDS / chunkDurSeconds) * liveTotalWeight;
         const othersTotalWeight = others.reduce((s, sg) => s + (sg.weight || 1), 0);
-        // Worst case for how big segA can grow: every other CUT shrinks all the
-        // way down to its own floor. Used to cap the typed value up front so the
-        // proportional redistribution below never has to fight an impossible ask.
         const maxSegAWeight = liveTotalWeight - others.length * minWeight;
         const maxSegASeconds = (maxSegAWeight / liveTotalWeight) * chunkDurSeconds;
 
@@ -2514,11 +2086,6 @@ class MinimaxTimelineEditor {
 
         const wantedWeight = (wanted / chunkDurSeconds) * liveTotalWeight;
         const deltaWeight = wantedWeight - (segA.weight || 1);
-        // Positive delta: segA grew, so every other CUT gives up its own
-        // proportional share of that. Negative delta (segA shrank): every
-        // other CUT instead gains its share — this is what lets shrinking one
-        // CUT hand its freed time to the whole rest of the chunk at once,
-        // instead of only its one immediate neighbour.
         if (othersTotalWeight > 0) {
           for (const other of others) {
             const share = (other.weight || 1) / othersTotalWeight;
@@ -2563,17 +2130,10 @@ class MinimaxTimelineEditor {
     text.value = seg.prompt || "";
     block.appendChild(text);
 
-    // Speaker tagging only matters in Reference mode (it drives the (Sx) tag next
-    // to that character's <Subject N> mentions) and only once this CUT actually
-    // has quoted dialogue to attribute — appears/disappears live as you type
-    // rather than needing a full re-render, so it never steals textarea focus.
     let speakerRows = this._buildDialogueSpeakerRows(chunkIdx, seg);
     block.appendChild(speakerRows);
     text.addEventListener("input", () => {
       seg.prompt = text.value;
-      // Editing real content in a chunk that just resurfaced from being hidden
-      // is exactly the "conscious review" the stale banner exists to prompt —
-      // clear it here too, not just via the explicit Reviewed button.
       if (chunk.stale) chunk.stale = false;
       this.commitChanges();
       const replacement = this._buildDialogueSpeakerRows(chunkIdx, seg);
@@ -2582,7 +2142,6 @@ class MinimaxTimelineEditor {
       this.commitChanges();
     });
 
-    // Resize handle (adjusts this block's weight vs. its right neighbor's)
     if (i < chunk.segments.length - 1) {
       const handle = document.createElement("div");
       handle.className = "mmd-cut-resize";
@@ -2590,7 +2149,6 @@ class MinimaxTimelineEditor {
       block.appendChild(handle);
     }
 
-    // Drag-to-reorder (whole block)
     block.addEventListener("dragstart", (e) => {
       block.classList.add("mmd-dragging");
       e.dataTransfer.setData("text/plain", String(i));
@@ -2643,14 +2201,6 @@ class MinimaxTimelineEditor {
     document.addEventListener("mouseup", onUp);
   }
 
-  // ── Character / First-Last-Frame / Location reference slots ────────────────
-  // Three columns: 1) First Frame / Last Frame (FFLF + Hybrid modes only —
-  // independent storage, no longer borrows Ref 1/Ref 2), 2) Ref 1..N character
-  // images (Reference + Hybrid modes), 3) Location — one primary slot plus up
-  // to 6 more, each swapped in for a specific chunk onward (see
-  // _resolve_location_for_chunk on the Python side). Columns 2/3 are hidden in
-  // plain First/Last Frame mode the same way reference video/audio already is —
-  // neither is used by that mode's own MiniMaxH3ImageToVideo call.
   _buildHybridChunkInputs(chunkIdx, chunk) {
     const panel = document.createElement("div"); panel.className = "mmd-chunk-inputs";
     const title = document.createElement("div"); title.className = "mmd-chunk-inputs-title"; title.textContent = "REFERENCES FOR THIS CHUNK"; panel.appendChild(title);
@@ -2718,9 +2268,6 @@ class MinimaxTimelineEditor {
     catch (err) { console.error("[MuseMinimaxDirector] Chunk frame upload failed", err); alert("Couldn't upload " + file.name + ": " + (err.message || err)); }
   }
   renderReferences() {
-    // Defensive/idempotent — Prompt Gen's per-chunk sections below need
-    // timeline.chunks correctly sized before they render, regardless of
-    // whether renderTimeline() (which also calls this) already ran this tick.
     this._syncChunkCount();
     this.refsArea.innerHTML = "";
     this.refsTitle.style.display = "flex";
@@ -2730,7 +2277,7 @@ class MinimaxTimelineEditor {
     const refsHeading = this.refsTitle.querySelector("span");
     if (refsHeading) refsHeading.textContent = isHybrid ? "📷 Shared Asset Library" : "📷 References";
     const showFrameCol = isFL || isHybrid;
-    const showRefCols = !isFL; // Reference (Omni) or Hybrid
+    const showRefCols = !isFL;
 
     const appendSection = (titleText, cards, addButton = null, hintText = "", parent = this.refsArea) => {
       const section = document.createElement("div");
@@ -2827,7 +2374,7 @@ class MinimaxTimelineEditor {
 
     if (hybridAuxGrid) this.refsArea.appendChild(hybridAuxGrid);
 
-    if (isFL) return; // no reference video/audio in First/Last Frame mode
+    if (isFL) return;
 
     const avHint = document.createElement("div");
     avHint.className = "mmd-track-hint";
@@ -2845,12 +2392,6 @@ class MinimaxTimelineEditor {
     for (let i = 0; i < REF_AV_SLOTS; i++) audioRow.appendChild(this._buildRefAvSlot("audio", i));
     this.refsArea.appendChild(audioRow);
 
-    // One Prompt Gen section per chunk — mirrors the CUT track's own per-chunk
-    // sections below, same numbering, same visibility rule (only chunks the
-    // current Total Duration / Chunk Size math actually implies are shown).
-    // Hidden for now (SHOW_PROMPT_GEN) — every chunk's prompt_gen_enabled just
-    // stays at its existing/default false either way, so hiding this doesn't
-    // change what execute() does; it only removes the UI for turning it on.
     if (SHOW_PROMPT_GEN) {
       const numChunksForPromptGen = this._numChunks();
       for (let c = 0; c < numChunksForPromptGen; c++) {
@@ -2859,11 +2400,6 @@ class MinimaxTimelineEditor {
     }
   }
 
-  // First/Last Frame — independent storage shared by First/Last Frame mode AND
-  // Hybrid mode (both dispatch to a node with its own dedicated first_frame/
-  // last_frame inputs, completely separate from ref_images on the H3 side —
-  // see muse_minimax_director.py's own comment on this). Equal-size rectangular
-  // boxes (.mmd-fl-slot), not the old thin Ref-1/Ref-2-shaped slits.
   _buildFrameSlot(which) {
     const key = which === "first" ? "firstFrameImage" : "lastFrameImage";
     const data = this.timeline[key] || (this.timeline[key] = {});
@@ -2932,12 +2468,6 @@ class MinimaxTimelineEditor {
     }
   }
 
-  // Location — index 0 is the always-present primary slot (implicitly chunk 1,
-  // no visible chunk switch — matches every other reference default). Slots
-  // 1+ are addable/removable, each with its own "from chunk #" switch; at
-  // render time the chunk matching (or most recently before) the current
-  // chunk wins, carrying forward until a later Location takes over (see
-  // _resolve_location_for_chunk on the Python side).
   _buildLocationSlot(idx) {
     const loc = this.timeline.locations[idx] || (this.timeline.locations[idx] = { chunk: idx + 1 });
     const isPrimary = idx === 0;
@@ -3148,15 +2678,6 @@ class MinimaxTimelineEditor {
     }
   }
 
-  // Continuation context for chunk N+1's Prompt Gen call. Prefers the previous
-  // chunk's own committed Prompt Gen text when it has one (already a full
-  // six-section prompt, including whatever style/soundscape/music it used) —
-  // but falls back to a plain-text summary built from that chunk's own CUTs
-  // plus its style_line/overall_soundscape/non_diegetic_music fields when it
-  // used the plain compiler instead. Without this fallback, a chunk following
-  // a plain-compiler chunk had zero context to continue from and Prompt Gen
-  // was outright blocked for it — there's no reason switching from manual CUTs
-  // to Prompt Gen partway through a video should lose continuity.
   _prevChunkContextText(chunkIdx) {
     if (chunkIdx <= 0) return "";
     const prev = this.timeline.chunks[chunkIdx - 1];
@@ -3175,16 +2696,6 @@ class MinimaxTimelineEditor {
     return parts.join("\n");
   }
 
-  // ── Integrated Prompt Gen (LLM-assisted six-section prompt writer) ─────────
-  // Uses the same reference images already dropped into the character/background
-  // slots above, plus a short brief, to draft a full H3 prompt. Nothing the LLM
-  // writes takes effect until Commit is clicked — Generate/Regenerate only ever
-  // touch this chunk's prompt_gen_draft_text, execute() only ever reads its
-  // prompt_gen_committed_text. One of these per chunk (see renderReferences) —
-  // chunk 2+ requires the previous chunk to already have some content, since its
-  // Generate call uses that as continuation context (see _prevChunkContextText),
-  // and chunk 2+'s own images/backend settings still come from the shared
-  // globals above.
   _buildPromptGenSection(chunkIdx) {
     const chunk = this.timeline.chunks[chunkIdx];
     const prevContext = this._prevChunkContextText(chunkIdx);
@@ -3311,9 +2822,6 @@ class MinimaxTimelineEditor {
     modelRow.appendChild(modelInput);
     wrap.appendChild(modelRow);
 
-    // Placeholder text shows a concrete worked example rather than the vague
-    // "blank = provider default", since that alone doesn't tell a first-time
-    // user what a filled-in value actually looks like.
     const initialPh = MinimaxTimelineEditor._promptGenPlaceholders(providerSelect.value);
     urlInput.placeholder = initialPh.url;
     modelInput.placeholder = initialPh.model;
@@ -3369,8 +2877,6 @@ class MinimaxTimelineEditor {
       chunk.prompt_gen_committed_text = chunk.prompt_gen_draft_text;
       this.commitChanges();
       updateStatus();
-      // A later chunk may have been blocked waiting on this one's commit —
-      // re-render so it unlocks immediately rather than needing another click.
       this.renderReferences();
     });
     commitRow.appendChild(commitBtn);
@@ -3437,14 +2943,6 @@ class MinimaxTimelineEditor {
     return wrap;
   }
 
-  // Same "Ref Audio N = Ref N's voice" positional convention already used by the
-  // normal CUT-based compiler — Ref Audio slot i pairs with character slot i (only
-  // the first REF_AV_SLOTS character slots can have a paired voice at all). Returns
-  // speakerAudioMap parallel to imageB64List: null = no voice reference for that
-  // Subject (model should invent one), or {n, retention} to cite <Audio n> with the
-  // wording appropriate to that slot's own retention dropdown (Voice Reference / Lip
-  // Sync / Partial Voice Match / Weak Reference — see AUDIO_RETENTION_OPTIONS). The
-  // background image (if any) is always appended last with no audio pairing.
   async _gatherPromptGenReferences() {
     const b64List = [];
     const speakerAudioMap = [];
@@ -3465,10 +2963,6 @@ class MinimaxTimelineEditor {
         speakerAudioMap.push(null);
       }
     }
-    // Chunk 1's own Location only — this feeds the (currently hidden) Prompt
-    // Gen drafting helper's continuation-context estimate, which only ever
-    // matches chunk 1's composition; see _resolve_location_for_chunk on the
-    // Python side for the real per-chunk resolution used at render time.
     const loc0 = this.timeline.locations && this.timeline.locations[0];
     if (loc0 && (loc0.file || loc0._blobUrl || loc0.image_b64)) {
       b64List.push(await this._resolveImageB64(loc0));
@@ -3477,7 +2971,6 @@ class MinimaxTimelineEditor {
     return { imageB64List: b64List, speakerAudioMap };
   }
 
-  // ── Reference video / audio slots (upload + scrub + trim) ──────────────────
   _buildRefAvSlot(kind, idx) {
     const isVideo = kind === "video";
     const listKey = isVideo ? "refVideos" : "refAudios";
@@ -3576,11 +3069,6 @@ class MinimaxTimelineEditor {
     const wrap = document.createElement("div");
     wrap.className = "mmd-av-media";
 
-    // _blobUrl only lives for the page session that created it via
-    // URL.createObjectURL — it goes dead after any reload, but the string itself
-    // gets saved into timeline_data and reloaded right along with it. entry.file
-    // (the real uploaded server path) is always durable, so it must win once it
-    // exists; _blobUrl is only a same-session fast path for brand new uploads.
     const src = entry.file ? comfyViewUrl(entry.file) : entry._blobUrl;
     let mediaEl;
     if (kind === "video") {
@@ -3603,11 +3091,6 @@ class MinimaxTimelineEditor {
       requestAnimationFrame(() => this._drawWaveform(canvas, entry));
     }
 
-    // The <audio>/<video> element's own duration (surfaced via loadedmetadata) is the
-    // authoritative one for playback/scrubbing purposes — some containers (e.g. certain
-    // FLAC files) report a misleadingly short duration from decodeAudioData, which is
-    // only used above for waveform peaks. Always sync to the media element once it's
-    // known, but don't clobber a trim point the user already set deliberately.
     const finalizeDuration = () => {
       if (!mediaEl.duration || !isFinite(mediaEl.duration)) return;
       const trimWasAtOldEnd = entry.trimEndSec === null || entry.trimEndSec === entry.sourceDurationSec;
@@ -3682,8 +3165,6 @@ class MinimaxTimelineEditor {
     const readout = document.createElement("div");
     readout.className = "mmd-av-trim-readout";
 
-    // Exact manual trim entry, ported from the Combo node. These edit the same
-    // persisted trimStartSec/trimEndSec values used by Set In/Set Out.
     const manualRow = document.createElement("div");
     manualRow.className = "mmd-av-trim-row mmd-av-trim-manual-row";
     const inInput = document.createElement("input");
@@ -3748,11 +3229,6 @@ class MinimaxTimelineEditor {
     wrap.appendChild(filename);
 
     if (kind === "audio") {
-      // Ref Audio N auto-pairs with Ref (character) N by position — Ref Audio 1 is
-      // always Ref 1's voice, Ref Audio 2 is always Ref 2's, etc. No need to
-      // describe whose voice it is when that's already known from the pairing;
-      // the description field below only matters as a fallback when there's no
-      // character in the matching Ref slot (e.g. an off-screen voice).
       const pairedChar = pairedCharacters[idx];
       const pairedFilled = pairedChar && (pairedChar.file || pairedChar.image_b64);
       const pairNote = document.createElement("div");
@@ -3793,14 +3269,6 @@ class MinimaxTimelineEditor {
       audioToggle.className = "mmd-box-checkbox";
       audioToggle.checked = !!entry.includeAudio;
       audioToggle.addEventListener("change", () => {
-        // CORRECTED 2026-09-04: this used to only commitChanges() — fine while
-        // nothing on screen depended on entry.includeAudio, but the Audio State
-        // dropdown added tonight is conditional on it (`if (entry.includeAudio)`
-        // below), so ticking the box silently changed the data without ever
-        // re-rendering the panel to actually show the now-relevant dropdown —
-        // confirmed directly: it only appeared after an unrelated refresh forced
-        // a redraw. Re-rendering here is what actually makes it show up
-        // immediately, same as every other control on this panel already does.
         entry.includeAudio = audioToggle.checked;
         this.commitChanges();
         this.renderReferences();
@@ -3828,12 +3296,6 @@ class MinimaxTimelineEditor {
         "Role", entry.role || "reference", VIDEO_ROLE_OPTIONS,
         (v) => { entry.role = v; },
       ));
-      // Default keys off role, not just description: a blank description on plain
-      // "Reference" role genuinely means weak_reference (pure motion/camera, no
-      // scene) — but the same blank description on "Editing source" means the
-      // opposite, since editing is supposed to keep the scene and only swap the
-      // person. Defaulting both to weak_reference was the exact trap that caused
-      // a real, confirmed bad render.
       const videoRetentionDefault = entry.retention || (
         entry.description ? "fully_preserved" : (entry.role === "editing_source" ? "partially_preserved" : "weak_reference")
       );
@@ -3842,12 +3304,6 @@ class MinimaxTimelineEditor {
         (v) => { entry.retention = v; },
       ));
 
-      // Only meaningful when this clip's audio is actually being sent — hidden
-      // otherwise so it can't imply a control over audio that isn't included at
-      // all. Separate field (entry.audioRetention) from the visual entry.retention
-      // above on purpose: a video can be "duplicate video, replace character"
-      // visually while its beat is still just a loose reference, or vice versa —
-      // these are two independent questions, not one shared setting.
       if (entry.includeAudio) {
         wrap.appendChild(this._miniSelectRow(
           "Audio State", entry.audioRetention || "reference", VIDEO_AUDIO_RETENTION_OPTIONS,
@@ -3855,16 +3311,6 @@ class MinimaxTimelineEditor {
         ));
       }
 
-      // 2026-09-04: lets one long source clip (e.g. a 45s dance) drive motion
-      // across a whole multi-chunk render instead of every chunk reusing the
-      // exact same Set In/Out window. Off by default — an existing workflow's
-      // single-window behavior is unchanged unless this is switched on. Set
-      // In/Out above should span the FULL performance when this is on (e.g.
-      // 0.00-45.00), not one chunk's worth — the backend carves each chunk's
-      // own slice out of that full window automatically, the same "walk
-      // forward through the source material one chunk at a time" idea Lip
-      // Sync's Whisper segments already use, just driven by chunk length
-      // instead of transcript timestamps.
       const continueRow = document.createElement("label");
       continueRow.className = "mmd-av-audio-toggle";
       continueRow.addEventListener("click", (e) => e.stopPropagation());
@@ -3882,15 +3328,6 @@ class MinimaxTimelineEditor {
       continueRow.appendChild(continueLabel);
       wrap.appendChild(continueRow);
 
-      // 2026-09-04: separate from Audio State's "Reuse exactly" — that still
-      // asks H3 to GENERATE audio matching this reference, which is only ever
-      // as faithful as the model's own compliance (confirmed inconsistent
-      // tonight, especially across a stitched multi-chunk render). This instead
-      // literally overlays the real source audio onto the finished output after
-      // generation — a true copy, not a generated approximation. Off by
-      // default, and explicitly not for Lip Sync (no word-level timing here) —
-      // for cases where the real soundtrack matters more than perfect mouth
-      // sync. Scoped to video refs only, same as everything else in this block.
       const overlayRow = document.createElement("label");
       overlayRow.className = "mmd-av-audio-toggle";
       overlayRow.addEventListener("click", (e) => e.stopPropagation());
@@ -3909,23 +3346,6 @@ class MinimaxTimelineEditor {
       overlayRow.appendChild(overlayLabel);
       wrap.appendChild(overlayRow);
 
-      // 2026-09-04: "Analyze First Frame" — captures the frame at THIS video's
-      // own current Set In point (not frame 0 of the raw file) and describes
-      // the existing scene for placement grounding, per the confirmed-real
-      // guidance (both MiniMax's own prompting docs and general video-
-      // composition research) that establishing scene anchors before
-      // describing new content helps place that content correctly — a
-      // placement/reasoning task, distinct from tonight's separate finding
-      // that describing motion H3 can already see doesn't add much. Reuses
-      // the exact same mediaEl the Set In/Out buttons already scrub — seek to
-      // trimStartSec, wait for the real "seeked" event (not just setting
-      // currentTime, which is async), draw to a canvas, and send it through
-      // the same data-URL format _resolveImageB64 already produces
-      // elsewhere, so the backend sees identical input shape to the existing
-      // per-image Analyze route. Result is editable (same pattern as every
-      // other description field), not auto-applied silently — see the
-      // style_line prepend in execute() for how it reaches the compiled
-      // prompt.
       const analyzeSceneBtn = document.createElement("button");
       analyzeSceneBtn.className = "mmd-analyze-btn";
       analyzeSceneBtn.style.marginTop = "6px";
@@ -3997,21 +3417,6 @@ class MinimaxTimelineEditor {
       });
       wrap.appendChild(sceneAnchorInput);
 
-      // CORRECTED 2026-09-04: the toggle above only makes the video FOLLOW
-      // however many chunks already exist — it doesn't create them. Confirmed
-      // directly this was the wrong half of the ask: the actual request was
-      // "Set Out past one chunk's length should be able to insert the chunks
-      // needed to cover it," the same job "Insert as Timed CUTs" does for a
-      // Whisper transcript, just driven by Set Out instead of segment count.
-      // Reuses _addChunkAfter (the same primitive the manual "+ Add Chunk" bar
-      // calls) in a loop rather than duplicating its duration_seconds/
-      // timeline.chunks bookkeeping, then does one final precise
-      // duration_seconds set so the last chunk absorbs the real remainder
-      // instead of overshooting to a round multiple of chunk size.
-      // Manual fallback for re-triggering without re-touching Set Out (e.g. Set
-      // Out was already correct before this feature existed) — same shared
-      // helper as the automatic Set Out hooks above, not a second copy of the
-      // insertion logic.
       const insertChunksBtn = document.createElement("button");
       insertChunksBtn.className = "mmd-analyze-btn";
       insertChunksBtn.style.marginTop = "6px";
@@ -4055,12 +3460,6 @@ class MinimaxTimelineEditor {
     return wrap;
   }
 
-  // ── Lip Sync transcription (Whisper, CPU-only) ──────────────────────────────
-  // Only shown when this slot's Retention is "fully_copy" (Lip Sync) — a Voice
-  // Reference doesn't need real words, only Lip Sync does. transcript_segments is
-  // the source of truth for both Prompt Gen (see _gatherPromptGenReferences) and
-  // Insert as Timed CUTs below — each segment keeps Whisper's own real start/end
-  // time, which is what makes pacing accurate instead of one undifferentiated block.
   _buildLipSyncBox(entry, idx) {
     const box = document.createElement("div");
     box.className = "mmd-lipsync-box";
@@ -4071,9 +3470,6 @@ class MinimaxTimelineEditor {
     hint.textContent = "Lip Sync needs the real spoken words, timed to the audio. Transcribe below (runs on CPU, no VRAM cost), then correct any mistakes by hand — accuracy drops on fast or sung lyrics.";
     box.appendChild(hint);
 
-    // Optional clean vocals/dialogue stem used by Whisper only. The main Ref
-    // Audio entry remains the exact full mix sent to H3; the backend deliberately
-    // ignores these transcription_* fields when assembling generation inputs.
     const transcriptionSource = document.createElement("div");
     transcriptionSource.className = "mmd-lipsync-transcription-source";
     transcriptionSource.style.marginTop = "6px";
@@ -4102,9 +3498,6 @@ class MinimaxTimelineEditor {
       });
       requestAnimationFrame(drawVocals);
 
-      // Older workflows may already contain a transcription-only upload from
-      // before waveform metadata was stored. Recover it lazily from the durable
-      // server file so the user does not have to upload the stem again.
       if (!entry.transcription_waveform_peaks?.length) {
         fetch(comfyViewUrl(entry.transcription_file))
           .then((r) => r.blob())
@@ -4344,14 +3737,6 @@ class MinimaxTimelineEditor {
       insertBtn.addEventListener("click", () => this._insertTranscriptAsCuts(entry, idx));
       box.appendChild(insertBtn);
 
-      // Added 2026-09-02: a visible, always-current readout of every CUT's real
-      // start/end time per chunk, exactly as currently laid out on the timeline
-      // (post-Insert, or after any hand edits since) — meant to be copy-pasted
-      // into a prompt-writing conversation elsewhere (a different thread/tool)
-      // so it can write CUT content matched to the real boundaries instead of
-      // guessing them from screenshots. Built fresh every time this panel
-      // renders (reads this.timeline.chunks directly, not transcript_segments),
-      // so it reflects manual edits too, not just a fresh transcribe+insert.
       const timingBox = document.createElement("div");
       timingBox.className = "mmd-cut-timing-box";
       timingBox.style.marginTop = "8px";
@@ -4388,10 +3773,6 @@ class MinimaxTimelineEditor {
     return box;
   }
 
-  // See copyTimingBtn above for why this exists. weight is each segment's own
-  // duration in seconds (not a start/end pair) — segments lay out sequentially
-  // within a chunk, so running cumulative sum of weight gives real boundaries,
-  // same math the backend itself uses to place each chunk's own cuts.
   _exportCutTimingText() {
     const lines = [];
     (this.timeline.chunks || []).forEach((chunk, chunkIdx) => {
@@ -4413,12 +3794,6 @@ class MinimaxTimelineEditor {
     return lines.join("\n").trim() + "\n";
   }
 
-  // Lip Sync-only: unlike every other path in this node, chunk count here is
-  // driven by the real recording's own length, not set by hand — a 60s transcript
-  // should produce 4 chunks, a 10s one should produce 1, matching whatever Chunk
-  // Size implies. Each line is routed into whichever chunk its own real timestamp
-  // falls into (same boundary math as the backend's own chunking), so a 22s line
-  // lands correctly in chunk 2 instead of being dropped or squeezed into chunk 1.
   _insertTranscriptAsCuts(entry, charIdx) {
     const segments = entry.transcript_segments || [];
     if (!segments.length) return;
@@ -4427,9 +3802,6 @@ class MinimaxTimelineEditor {
     const selectedWindowLength = entry.trimEndSec !== null && entry.trimEndSec !== undefined
       ? Math.max(0.1, Number(entry.trimEndSec) - Number(entry.trimStartSec || 0))
       : null;
-    // The selected audio window, not the last detected word, defines the video
-    // duration. Instrumental intros/outros often contain no Whisper segments but
-    // still need real timeline space and generation chunks.
     const realEnd = selectedWindowLength || entry.transcription_duration_sec || transcriptEnd;
     const durWidget = this.realWidgets.duration_seconds;
     if (durWidget) {
@@ -4440,10 +3812,6 @@ class MinimaxTimelineEditor {
     this._syncChunkCount();
     const bounds = this._chunkBoundsSeconds();
 
-    // Whisper segments are often whole sung phrases and can straddle a 15s H3
-    // boundary. Expand them into per-chunk lyric fragments using Whisper's real
-    // word timestamps; otherwise a phrase beginning at 27.8s was clipped to 2.2s
-    // at the end of Chunk 2 and its remaining words vanished from Chunk 3.
     const expandedSegments = [];
     for (const seg of segments) {
       const segStart = Number(seg.start || 0);
@@ -4456,8 +3824,6 @@ class MinimaxTimelineEditor {
 
       let timedWords = Array.isArray(seg.words) ? seg.words.filter((w) => (w.text || "").trim()) : [];
       if (!timedWords.length) {
-        // Backward-compatible fallback for transcripts made before word timings
-        // were stored. Re-Transcribe replaces this estimate with exact timings.
         const rawWords = (seg.text || "").trim().split(/\s+/).filter(Boolean);
         const wordDur = (segEnd - segStart) / Math.max(1, rawWords.length);
         timedWords = rawWords.map((text, i) => ({
@@ -4484,9 +3850,6 @@ class MinimaxTimelineEditor {
       }
     }
 
-    // Insertion is a rebuild operation, not an append operation. This makes the
-    // button safe to press again after correcting a transcription and prevents
-    // duplicate lyric CUTs from accumulating.
     for (let chunkIdx = 0; chunkIdx < bounds.length; chunkIdx++) {
       const chunk = this.timeline.chunks[chunkIdx];
       const [chunkStart, chunkEnd] = bounds[chunkIdx];
@@ -4515,8 +3878,6 @@ class MinimaxTimelineEditor {
       if (cursor < chunkEnd - 0.005) {
         rebuilt.push({ prompt: "", weight: chunkEnd - cursor, _timing_spacer: true });
       }
-      // A completely lyric-free chunk still needs one timing spacer so its full
-      // duration remains represented while Style alone directs the visuals.
       chunk.segments = rebuilt.length
         ? rebuilt
         : [{ prompt: "", weight: chunkEnd - chunkStart, _timing_spacer: true }];
@@ -4604,9 +3965,6 @@ class MinimaxTimelineEditor {
       const preview = document.createElement("div");
       preview.className = "mmd-char-preview";
       const img = document.createElement("img");
-      // See the same comment on the ref video/audio media src above — a dead
-      // _blobUrl from a previous page session must never win over the durable
-      // uploaded file path once one exists.
       img.src = data.file ? comfyViewUrl(data.file) : (data._blobUrl || data.image_b64);
       preview.appendChild(img);
       slot.appendChild(preview);
@@ -4674,11 +4032,6 @@ class MinimaxTimelineEditor {
   }
 
   async _setSlotImage(idx, file) {
-    // Uploaded (like ref_video/ref_audio), not base64-embedded — a base64 image
-    // inline in timeline_data can push a single workflow draft past the browser's
-    // localStorage per-entry autosave budget (~750KB), which silently evicts the
-    // draft and loses any unsaved edits every time you leave and return to the
-    // workflow. A tiny file-path string avoids that entirely.
     try {
       const uploaded = await uploadRefFile(file);
       const existing = this.timeline.characters[idx] || {};
@@ -4702,9 +4055,6 @@ class MinimaxTimelineEditor {
   }
 
   _buildAnalyzeSettingsPanel() {
-    // [2026-09-06] Always visible now (see the constructor's own "Settings"
-    // heading, above References) — no longer toggled by a gear button, so this
-    // no longer starts hidden. display gets set to "flex" by the caller.
     const panel = document.createElement("div");
     panel.className = "mmd-gear-panel";
     panel.addEventListener("click", (e) => e.stopPropagation());
@@ -4847,17 +4197,12 @@ class MinimaxTimelineEditor {
     return panel;
   }
 
-  // `data` is the reference entry itself (character or Location), not an index —
-  // both callers already have it in hand. `labelIndex` is only cosmetic (feeds
-  // the backend's "Analyzing reference N" log line).
   async runAnalysis(data, labelIndex, btn, descInput) {
     if (btn.classList.contains("mmd-loading")) return;
     btn.classList.add("mmd-loading");
     btn.textContent = "Analyzing...";
     try {
       const imageB64 = await this._resolveImageB64(data);
-      // Self-contained route owned by this package (no dependency on any other
-      // Muse package) — tuned to produce <Subject N>-style sentences directly.
       const resp = await api.fetchApi("/muse_minimax_director_v1_4/analyze_character", {
         method: "POST",
         body: JSON.stringify({
@@ -4898,8 +4243,6 @@ app.registerExtension({
     nodeType.prototype.onNodeCreated = function () {
       const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
 
-      // Hide the raw JSON widget, and the native copies of the widgets we re-skin
-      // into boxed sections — the DOM editor below is the real UI for all of them.
       for (const w of this.widgets || []) {
         if (HIDDEN_WIDGET_NAMES.includes(w.name) || BOXED_WIDGET_NAMES.includes(w.name)) {
           hideWidget(w);
@@ -4908,7 +4251,6 @@ app.registerExtension({
 
       this._museMinimaxEditor = new MinimaxTimelineEditor(this);
       const editor = this._museMinimaxEditor;
-      // ComfyUI owns the shell's allocated height, never the measured content.
       editor.layoutShell = document.createElement("div");
       editor.layoutShell.style.cssText = "position:relative;width:100%;overflow:hidden;";
       editor.layoutLabel = document.createElement("div");
@@ -4923,16 +4265,7 @@ app.registerExtension({
         serialize: false,
         hideOnZoom: false,
       });
-      // Ported from the Combo/TwoStage node's own working dashboard — see
-      // _attachAutoResize/_scheduleNodeResize for the real, ResizeObserver-
-      // based mechanism that actually keeps the node in sync with its
-      // content. This computeSize is only LiteGraph's own fallback query;
-      // offsetHeight/scrollHeight (not getBoundingClientRect) since those are
-      // layout-box measurements, not subject to the async canvas-transform-
-      // attachment delay that caused every earlier attempt here to misread
-      // collapsed/transient sizes.
       timelineWidget.computeSize = (width) => {
-        // Only return a validated measurement, not a transient allocation.
         return [Math.max(this.size?.[0] || width || MMD_DEFAULT_WIDTH, 560),
           this._museMinimaxEditor?._contentHeight || MMD_LOADING_HEIGHT];
       };
@@ -4942,14 +4275,6 @@ app.registerExtension({
       return r;
     };
 
-    // onNodeCreated fires before ComfyUI applies a loaded workflow's saved
-    // widgets_values onto the widgets — so building the DOM editor's in-memory
-    // state there (in onNodeCreated) only ever sees timeline_data's default "{}",
-    // never the real saved characters/segments/images. Without this hook, the
-    // editor would silently keep showing (and re-saving) that empty default even
-    // though the actual saved data was intact in the widget/file the whole time.
-    // onConfigure fires after the real widgets_values has been applied, so
-    // re-syncing here is what actually picks up the loaded data.
     const onConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
       const r = onConfigure ? onConfigure.apply(this, arguments) : undefined;

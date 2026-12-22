@@ -69,8 +69,6 @@ def python_candidates(root):
 
 
 def select_python(root, explicit=None):
-    # A Linux venv's bin/python is normally a symlink to the system binary.
-    # Resolving it discards the venv and installs into the wrong environment.
     candidate = Path(explicit).expanduser() if explicit else next(
         (p for p in python_candidates(root) if p.is_file()), Path(sys.executable))
     return candidate.absolute()
@@ -101,7 +99,6 @@ def main():
         raise RuntimeError("Git is required. Install Git before continuing.")
     if not args.runpod and not (root / "comfy_extras/nodes_minimax_h3.py").is_file():
         raise RuntimeError("This ComfyUI lacks native H3 support. Update ComfyUI separately first.")
-    # Preserve the working CUDA/PyTorch installation, including CUDA build suffixes.
     protected = {}
     for package in ("torch", "torchvision", "torchaudio"):
         try:
@@ -133,7 +130,6 @@ def main():
         print("Cancelled. Nothing changed.")
         return 0
     run([sys.executable, "-m", "pip", "--version"])
-    # Stage downloads outside custom_nodes; a failed clone must not become a live node.
     stage = Path(tempfile.mkdtemp(prefix="muse-public-installer-"))
     print("Download/log staging folder:", stage)
     constraints = stage / "constraints.txt"

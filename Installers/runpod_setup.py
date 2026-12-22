@@ -1,4 +1,3 @@
-"""RunPod-only workflow and persistent, loopback-only Ollama setup."""
 import argparse
 import copy
 import json
@@ -15,7 +14,6 @@ import urllib.request
 
 WORKFLOW = 'Muse MiniMax Director - RunPod.json'
 MODEL = 'gemma3:4b'
-# Dedicated port avoids taking over an existing Ollama server.
 URL = 'http://127.0.0.1:11435'
 ARCHIVE = 'https://ollama.com/download/ollama-linux-amd64.tar.zst'
 
@@ -35,7 +33,6 @@ def workflow(source):
             changes = {'seam_interpolation_frames': 0, 'timeline_data': json.dumps(timeline)}
         if changes:
             node.setdefault('properties', {})['muse_runpod_named_widgets'] = True
-            # This supplied export stores named and positional widgets in the same order.
             if list(named.values()) != node['widgets_values']:
                 raise RuntimeError('Workflow widget layout changed; refusing positional guesses.')
             for key, value in changes.items():
@@ -47,7 +44,6 @@ def workflow(source):
     return result
 
 def ensure_kjnodes(target, sha):
-    """Upgrade only an incompatible, clean, official Git checkout."""
     def git(*args):
         return subprocess.run(['git', '-C', str(target), *args], check=True,
                               capture_output=True, text=True).stdout.strip()
@@ -72,7 +68,6 @@ def ensure_kjnodes(target, sha):
         raise RuntimeError('KJNodes MiniMax source check failed after update.')
 
 def publish_workflow(source, destination):
-    """Refresh the installed example while retaining any previous saved copy."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists() and destination.read_bytes() != source.read_bytes():
         import hashlib
@@ -83,7 +78,6 @@ def publish_workflow(source, destination):
     shutil.copy2(source, destination)
 
 def configure_previews(target):
-    """Use KJ's existing WebP preview path on RunPod; final output is unaffected."""
     path = target / 'nodes/preview_override_node.py'
     text = path.read_text(encoding='utf8')
     old = '_NVENC_AVAILABLE = _HAS_NVENC and not _csp_blocks_video()'
@@ -130,7 +124,6 @@ def start(root):
                 time.sleep(1)
         else:
             raise RuntimeError('Ollama did not become ready; inspect ' + str(runtime / 'server.log'))
-    # A non-Ollama service occupying the port must fail visibly.
     api('/api/version')
     return binary
 
@@ -147,7 +140,6 @@ def install(root):
         archive = runtime.parent / 'ollama-linux-amd64.tar.zst.part'
         subprocess.run(['curl', '-fL', '--retry', '5', '-C', '-', '-o', str(archive), ARCHIVE], check=True)
         runtime.mkdir(exist_ok=True)
-        # Filter rejects archive traversal and links escaping this dedicated directory.
         with archive.open('rb') as data, zstandard.ZstdDecompressor().stream_reader(data) as stream:
             with tarfile.open(fileobj=stream, mode='r|') as package:
                 package.extractall(runtime, filter='data')
